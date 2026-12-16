@@ -1,0 +1,23 @@
+# Public distribution. Keep documentation and local data out by default.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/Info.plist
+!/build.sh
+!/Sources/
+/Sources/*
+!/Sources/*.swift
+!/Resources/
+/Resources/*
+!/Resources/AppIcon.icns
+!/aiuse/
+/aiuse/*
+!/aiuse/AIUsage.html
+!/aiuse/ai-usage-dashboard
+!/aiuse/aiuse-gui
+!/aiuse/aiuse_config.py
+!/aiuse/claude-pick
+!/aiuse/codex-pick
+!/aiuse/config.example.json
+!/aiuse/install.sh

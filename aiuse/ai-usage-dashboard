@@ -1,0 +1,1387 @@
+#!/usr/bin/env python3
+"""ai-usage-dashboard -- weekly limits, sign-in status and token totals for your AI coding CLIs.
+
+Covers Claude Code, Codex CLI, Grok Build and the Antigravity CLI (agy), one row per account.
+Accounts come from ~/.config/aiuse/config.json (see aiuse_config.py and config.example.json);
+without that file each CLI's default home is used when it exists.
+
+Weekly limits are fetched live from each provider's own usage endpoint (the ones the CLIs'
+/usage-style screens call; none costs quota), falling back to the snapshot each CLI writes
+for itself. These endpoints are undocumented and may change. Everything else is read from
+local files.
+
+  - Claude Code: LIVE from api.anthropic.com/api/oauth/usage with each account's OAuth token
+        from the macOS Keychain, via claude-pick's live_util (shares ~/.cache/claude-pick.json).
+        Fallback: <config dir>/.claude.json -> cachedUsageUtilization (only updated when that
+        account opens /usage, so it can be days old). The "src" column says which one is shown.
+        Only all-models limits count (same as claude-pick); a model-scoped weekly cap is only
+        mentioned in the row note.
+  - Codex CLI:   LIVE from chatgpt.com/backend-api/wham/usage (as codex-pick); fallback
+                 <CODEX_HOME>/sessions/**/rollout-*.jsonl, the newest `token_count` event's
+                 `rate_limits.{primary,secondary}`. Windows are bucketed by length (>= 1 day = weekly).
+  - Grok Build:  LIVE from cli-chat-proxy.grok.com/v1/billing?format=credits; fallback
+                 ~/.grok/logs/unified.jsonl ("billing: fetched credits config").
+  - agy:         `agy -p /usage` and `/credits` (no quota); fallback ~/.cache/agy-usage.json.
+
+  Snapshots only advance when that account is actually used, so the "as of" column shows the
+  snapshot's age. If a snapshot is older than its window's resets_at, the window has rolled over
+  untouched and is shown as 0% (dimmed).
+
+Token/cost columns:
+  - Claude Code: <config dir>/stats-cache.json + a live sum of today's session JSONLs
+  - Codex CLI:   <CODEX_HOME>/state_5.sqlite (threads.tokens_used)
+  - Grok Build:  ~/.grok/sessions/*/*/updates.jsonl (turn_completed usage)
+
+Sign-in status comes from each CLI's own status subcommand (`claude auth status`,
+`codex login status`), cached for --auth-interval seconds.
+
+`aiuse` (a symlink to this script) opens a native macOS window (aiuse-gui, same data);
+`aiuse --term` / `ai-usage-dashboard` keep this terminal view.
+
+Edit PRICING_PER_MTOK if Anthropic's published prices change -- the cost column is an
+estimate, not a bill.
+"""
+import argparse
+import base64
+import concurrent.futures
+import datetime
+import json
+import os
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import aiuse_config  # noqa: E402
+
+HOME = Path.home()
+
+# Accounts come from ~/.config/aiuse/config.json -- see aiuse_config.py / config.example.json.
+CLAUDE_PROFILES = aiuse_config.claude_profiles()  # name -> CLAUDE_CONFIG_DIR (None = default account)
+CODEX_PROFILES = aiuse_config.codex_profiles()    # name -> CODEX_HOME
+GROK_PROFILES = aiuse_config.grok_profiles()      # name -> Grok Build home (~/.grok)
+
+CLAUDE_PICK_PATH = HERE / "claude-pick"
+CODEX_PICK_PATH = HERE / "codex-pick"
+CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+GROK_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
+
+# Antigravity CLI (agy): one Google account; `agy -p /usage --output-format json` prints its quota
+# groups (Gemini / Claude+GPT), each with a weekly and a 5h window. Costs no quota (~4s).
+AGY_HOME = HOME / ".gemini" / "antigravity-cli"
+AGY_SNAPSHOT = HOME / ".cache" / "agy-usage.json"  # last good live result, the src=cache fallback
+AGY_GROUPS = [("agy-gemini", "Gemini"), ("agy-3p", "Claude")]  # row name -> group-name prefix
+# Grok's costUsdTicks are 1e-10 USD each
+GROK_USD_PER_TICK = 1e-10
+
+# USD per 1,000,000 tokens. Rough Anthropic list-price tiers by model-name substring,
+# matched in order -- EDIT to match current https://www.anthropic.com/pricing before
+# trusting the $ totals for anything other than a rough sense of scale.
+PRICING_PER_MTOK = [
+    ("opus", dict(input=15.0, output=75.0, cache_read=1.50, cache_write=18.75)),
+    ("sonnet", dict(input=3.0, output=15.0, cache_read=0.30, cache_write=3.75)),
+    ("haiku", dict(input=0.80, output=4.0, cache_read=0.08, cache_write=1.0)),
+]
+
+AUTH_TIMEOUT_SECONDS = 8
+# how many of the newest rollout files to tail-scan per codex account for rate limits
+CODEX_ROLLOUTS_SCANNED = 8
+
+COLOR = {"red": "\x1b[31m", "yellow": "\x1b[33m", "green": "\x1b[32m", "dim": "\x1b[2m", "reset": "\x1b[0m"}
+_auth_cache = {}  # name -> (checked_at_monotonic, result dict)
+
+# column label -> (width, alignment, drop_priority). Header and every row are built
+# from the same spec so colored cells (which pad *then* wrap in invisible ANSI codes)
+# always line up with the header, no matter how many rows hit the error branches.
+# drop_priority 0 = never dropped; higher numbers are dropped first when the
+# terminal is too narrow for the full table.
+CLAUDE_COLUMNS = [
+    ("profile", 9, "<", 0),
+    ("auth", 10, "<", 0),
+    ("email", 36, "<", 2),
+    ("plan", 6, "<", 4),
+    ("week limit", 22, "<", 0),
+    ("src", 5, "<", 3),
+    ("as of", 7, ">", 3),
+    ("today", 8, ">", 6),
+    ("total", 8, ">", 7),
+    ("cost", 11, ">", 5),
+]
+CODEX_COLUMNS = [
+    ("profile", 9, "<", 0),
+    ("auth", 10, "<", 0),
+    ("email", 36, "<", 2),
+    ("plan", 6, "<", 4),
+    ("week limit", 22, "<", 0),
+    ("src", 5, "<", 3),
+    ("as of", 7, ">", 3),
+    ("today", 8, ">", 6),
+    ("total", 8, ">", 7),
+    ("sessions", 8, ">", 8),
+    ("login age", 9, ">", 9),
+    ("refreshed", 9, ">", 9),
+]
+# Grok only reports a weekly credit window, so there is no 5h column.
+GROK_COLUMNS = [
+    ("profile", 9, "<", 0),
+    ("auth", 10, "<", 0),
+    ("email", 36, "<", 2),
+    ("plan", 16, "<", 4),
+    ("week limit", 22, "<", 0),
+    ("src", 5, "<", 3),
+    ("as of", 7, ">", 3),
+    ("today", 8, ">", 6),
+    ("total", 8, ">", 7),
+    ("cost", 11, ">", 5),
+    ("sessions", 8, ">", 8),
+]
+AGY_COLUMNS = [
+    ("profile", 10, "<", 0),
+    ("auth", 10, "<", 0),
+    ("email", 30, "<", 2),
+    ("plan", 12, "<", 4),
+    ("week limit", 22, "<", 0),
+    ("src", 5, "<", 3),
+    ("as of", 7, ">", 3),
+]
+
+
+def colorize(text, color, enabled):
+    if not enabled or not color:
+        return text
+    return f"{COLOR[color]}{text}{COLOR['reset']}"
+
+
+def fit_columns(columns, term_width):
+    """Drop the least important columns until the table fits the terminal.
+
+    Returns (label, width, align) triples -- priority is only used here."""
+    cols = list(columns)
+
+    def total(c):
+        return sum(w for _, w, _, _ in c) + max(0, len(c) - 1)
+
+    while total(cols) > term_width:
+        droppable = [i for i, c in enumerate(cols) if c[3] > 0]
+        if not droppable:
+            break
+        cols.pop(max(droppable, key=lambda i: cols[i][3]))
+    return [(label, width, align) for label, width, align, _ in cols]
+
+
+def make_header(columns):
+    return " ".join(f"{label:{align}{width}}" for label, width, align in columns)
+
+
+def total_values(columns, filled):
+    """TOTAL row: blank (not "-") for every column we have no total for."""
+    values = {label: "" for label, _, _ in columns}
+    values.update(filled)
+    return values
+
+
+def make_row(columns, values, colors, enabled):
+    cells = []
+    for label, width, align in columns:
+        text = values.get(label)
+        text = "-" if text is None else str(text)
+        if len(text) > width:  # never let a long value (e.g. a long email) shift the grid
+            text = text[: width - 1] + "~"
+        padded = f"{text:{align}{width}}"
+        cells.append(colorize(padded, colors.get(label), enabled))
+    return " ".join(cells)
+
+
+def limit_info(window, now):
+    """{pct, left, color, resets_at} for one rate-limit window, or None.
+
+    pct = REAL % of the window already used. A window whose resets_at has already
+    passed is reported as 0% and dimmed: the snapshot predates the reset, and any
+    usage since would have written a newer snapshot, so the fresh window is untouched."""
+    if not window or window.get("pct") is None:
+        return None
+    resets_at = window.get("resets_at")
+    rolled = bool(resets_at) and resets_at <= now
+    pct = 0 if rolled else max(0, min(100, int(round(window["pct"]))))
+    if rolled:
+        color = "dim"
+    elif pct >= 80 or window.get("severity") in ("critical", "exceeded"):
+        color = "red"
+    elif pct >= 50 or window.get("severity") == "warning":
+        color = "yellow"
+    else:
+        color = "green"
+    return {
+        "pct": pct,
+        "left": "-" if rolled or not resets_at else fmt_delta(resets_at - now),
+        "resets_at": None if rolled else resets_at,
+        "color": color,
+    }
+
+
+def limit_cell(info, width=8):
+    """'[####----]  43%  2d11h' -- (text, color) for the terminal table."""
+    if not info:
+        return None, None
+    filled = int(round(width * info["pct"] / 100))
+    bar = "#" * filled + "-" * (width - filled)
+    return f"[{bar}] {info['pct']:>3}% {info['left']:>6}", info["color"]
+
+
+def fmt_tokens(n):
+    if n is None:
+        return "-"
+    a = abs(n)
+    if a >= 1_000_000_000:
+        s = f"{n / 1_000_000_000:.2f}B"
+    elif a >= 1_000_000:
+        s = f"{n / 1_000_000:.1f}M"
+    elif a >= 1_000:
+        s = f"{n / 1_000:.1f}K"
+    else:
+        s = str(n)
+    return s
+
+
+def fmt_usd(n):
+    return "-" if n is None else f"${n:,.2f}"
+
+
+def fmt_delta(seconds):
+    """Compact duration like '12d4h', '3h5m', '42m'. Negative means 'ago'/'overdue'."""
+    if seconds is None:
+        return "-"
+    sign = "-" if seconds < 0 else ""
+    s = int(abs(seconds))
+    d, rem = divmod(s, 86400)
+    h, rem = divmod(rem, 3600)
+    m, _ = divmod(rem, 60)
+    if d > 0:
+        out = f"{d}d{h}h"
+    elif h > 0:
+        out = f"{h}h{m}m"
+    else:
+        out = f"{m}m"
+    return sign + out
+
+
+def parse_iso(ts):
+    if not ts:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def price_for_model(model):
+    for needle, rates in PRICING_PER_MTOK:
+        if needle in model.lower():
+            return rates
+    return None
+
+
+def decode_jwt_claims(token):
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload))
+    except Exception:
+        return {}
+
+
+def run_status_cmd(args, env_overrides, timeout=AUTH_TIMEOUT_SECONDS):
+    env = os.environ.copy()
+    for key, value in env_overrides.items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
+    try:
+        proc = subprocess.run(args, env=env, capture_output=True, text=True, timeout=timeout)
+        return proc.returncode, proc.stdout.strip(), None
+    except FileNotFoundError:
+        return None, "", f"'{args[0]}' not found on PATH"
+    except subprocess.TimeoutExpired:
+        return None, "", "timed out"
+    except Exception as exc:
+        return None, "", str(exc)
+
+
+def check_claude_auth(config_dir_override):
+    # Only set CLAUDE_CONFIG_DIR for the non-default profiles. Claude Code's default
+    # profile keeps its OAuth session in the macOS Keychain, only reachable when the
+    # env var is truly unset -- setting it even to the same default path makes the
+    # CLI look for a (nonexistent) separate credential store and report LOGGED OUT.
+    env_overrides = {"CLAUDE_CONFIG_DIR": str(config_dir_override) if config_dir_override else None}
+    rc, out, err = run_status_cmd(["claude", "auth", "status"], env_overrides)
+    if err:
+        return {"status": "ERROR", "detail": err}
+
+    try:
+        data = json.loads(out)
+    except json.JSONDecodeError:
+        return {"status": "ERROR", "detail": "unparseable auth status output"}
+
+    logged_in = bool(data.get("loggedIn"))
+    return {
+        "status": "OK" if logged_in else "LOGGED OUT",
+        "email": data.get("email"),
+        "plan": data.get("subscriptionType"),
+    }
+
+
+def check_codex_auth(codex_home):
+    auth_path = codex_home / "auth.json"
+
+    email = None
+    plan = None
+    login_age = None
+    refreshed_ago = None
+    if auth_path.exists():
+        try:
+            auth = json.loads(auth_path.read_text())
+            claims = decode_jwt_claims(auth.get("tokens", {}).get("id_token", ""))
+            email = claims.get("email")
+            plan = (claims.get("https://api.openai.com/auth") or {}).get("chatgpt_plan_type")
+            if claims.get("auth_time"):
+                login_age = time.time() - claims["auth_time"]
+            last_refresh = auth.get("last_refresh")
+            if last_refresh:
+                refreshed_ago = time.time() - datetime.datetime.fromisoformat(
+                    last_refresh.replace("Z", "+00:00")
+                ).timestamp()
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+
+    # codex login status is a fast local check (no network round-trip observed);
+    # its exit code is the authoritative logged-in signal. The id/access token's
+    # own `exp` claim is deliberately ~1h and gets refreshed lazily on next use,
+    # so it's a poor "expired" signal and is intentionally not used for status.
+    rc, out, err = run_status_cmd(["codex", "login", "status"], {"CODEX_HOME": str(codex_home)})
+    if err:
+        return {
+            "status": "ERROR",
+            "detail": err,
+            "email": email,
+            "plan": plan,
+            "login_age": login_age,
+            "refreshed_ago": refreshed_ago,
+        }
+
+    return {
+        "status": "OK" if rc == 0 else "LOGGED OUT",
+        "email": email,
+        "plan": plan,
+        "login_age": login_age,
+        "refreshed_ago": refreshed_ago,
+    }
+
+
+def get_auth(name, kind, target, auth_interval):
+    cached = _auth_cache.get(name)
+    now = time.monotonic()
+    if cached and now - cached[0] < auth_interval:
+        return cached[1]
+    result = check_claude_auth(target) if kind == "claude" else check_codex_auth(target)
+    _auth_cache[name] = (now, result)
+    return result
+
+
+def status_color(status):
+    return {"LOGGED OUT": "red", "ERROR": "red", "TOKEN REJECTED": "red", "WRONG ACCOUNT": "red", "STALE": "yellow", "API KEY": "yellow",
+            "EXPIRED": "yellow"}.get(status, "green")
+
+
+# ---------------------------------------------------------------- rate limits
+
+
+def claude_config_candidates(config_dir):
+    """Where a profile's .claude.json can live.
+
+    The default profile (no CLAUDE_CONFIG_DIR) writes ~/.claude.json; ~/.claude/.claude.json
+    exists too but is only a small migration stub, so both are tried and the one that
+    actually carries cachedUsageUtilization wins."""
+    if config_dir:
+        return [config_dir / ".claude.json"]
+    return [HOME / ".claude.json", HOME / ".claude" / ".claude.json"]
+
+
+def claude_windows(util):
+    """5h / week windows from a /usage payload (live or cached).
+
+    Only the all-models limits count -- same rule as claude-pick. Model-scoped
+    caps (e.g. Fable-only weekly) are returned separately as "scoped" so they
+    can be mentioned in a note without replacing the account's real weekly %."""
+    limits = util.get("limits") or []
+    windows = {}
+    for bucket, group, key in (("5h", "session", "five_hour"), ("week", "weekly", "seven_day")):
+        entries = [
+            e for e in limits
+            if e.get("group") == group and e.get("percent") is not None and not e.get("scope")
+        ]
+        if entries:
+            best = max(entries, key=lambda e: e["percent"])
+            windows[bucket] = {
+                "pct": best["percent"],
+                "resets_at": parse_iso(best.get("resets_at")),
+                "severity": best.get("severity"),
+            }
+            continue
+        # Fallback for older payloads without limits[].
+        raw = util.get(key)
+        if isinstance(raw, dict) and raw.get("utilization") is not None:
+            windows[bucket] = {"pct": raw["utilization"], "resets_at": parse_iso(raw.get("resets_at")), "severity": None}
+
+    scoped = [
+        e for e in limits
+        if e.get("group") == "weekly" and e.get("scope") and e.get("percent") is not None
+    ]
+    if scoped:
+        best = max(scoped, key=lambda e: e["percent"])
+        windows["scoped"] = {
+            "pct": best["percent"],
+            "resets_at": parse_iso(best.get("resets_at")),
+            "label": ((best["scope"].get("model") or {}).get("display_name")) or "model",
+        }
+    return windows
+
+
+def load_claude_cached_limits(config_dir):
+    """Fallback: the /usage snapshot Claude Code caches in .claude.json.
+
+    It's only rewritten when that profile opens /usage, so it can be days old."""
+    for path in claude_config_candidates(config_dir):
+        if not path.exists():
+            continue
+        try:
+            cached = json.loads(path.read_text()).get("cachedUsageUtilization")
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        if not cached:
+            continue
+        windows = claude_windows(cached.get("utilization") or {})
+        if windows:
+            fetched_at = (cached.get("fetchedAtMs") or 0) / 1000 or None
+            return {"fetched_at": fetched_at, "windows": windows, "src": "cache"}
+    return {"fetched_at": None, "windows": {}, "src": None}
+
+
+_claude_pick = None
+
+
+def claude_pick():
+    """claude-pick as a module -- reuse its keychain-token read/refresh instead of a copy."""
+    global _claude_pick
+    if _claude_pick is None:
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import module_from_spec, spec_from_loader
+
+        loader = SourceFileLoader("claude_pick", str(CLAUDE_PICK_PATH))
+        module = module_from_spec(spec_from_loader("claude_pick", loader))
+        loader.exec_module(module)
+        _claude_pick = module
+    return _claude_pick
+
+
+def fetch_claude_live(name, max_age):
+    """Live /api/oauth/usage for one account via claude-pick's live_util (no quota cost).
+
+    Shares ~/.cache/claude-pick.json with claude-pick: a good result <= max_age old is reused
+    without a call, and on failure the last good live result comes back alongside the error.
+    Returns (util payload, fetched_at, error text)."""
+    try:
+        cp = claude_pick()
+    except Exception as exc:
+        return None, None, f"claude-pick: {exc}"
+    if name not in cp.PROFILES:
+        return None, None, "not in claude-pick PROFILES"
+    return cp.live_util(name, max_age)
+
+
+_live_cache = {}  # (kind, name) -> (checked_at_monotonic, limits dict)
+
+
+def live_limits_all(kind, profiles, fetch, usage_interval):
+    """fetch(target) for every profile, in parallel, at most once per usage_interval seconds.
+
+    fetch returns a limits dict whose "src" is "live", or the local snapshot with
+    src "cache" and the reason in "live_error"."""
+    now = time.monotonic()
+    stale = [
+        name for name in profiles
+        if (kind, name) not in _live_cache or now - _live_cache[(kind, name)][0] >= usage_interval
+    ]
+    if stale:
+        with concurrent.futures.ThreadPoolExecutor(len(stale)) as ex:
+            for name, limits in zip(stale, ex.map(lambda n: fetch(profiles[n]), stale)):
+                _live_cache[(kind, name)] = (now, limits)
+    return {name: _live_cache[(kind, name)][1] for name in profiles}
+
+
+def load_claude_limits_all(usage_interval):
+    """Limits for every Claude profile: live /api/oauth/usage, else the .claude.json cache."""
+    name_of = {cfg: name for name, cfg in CLAUDE_PROFILES.items()}
+
+    def fetch(config_dir):
+        util, at, err = fetch_claude_live(name_of[config_dir], usage_interval / 2)  # reuse only claude-pick's recent fetches, not our own last round
+        snapshot = load_claude_cached_limits(config_dir)
+        if util is not None and (not err or at >= (snapshot.get("fetched_at") or 0)):
+            # live, or (on failure) the last good live result when it beats the .claude.json snapshot
+            limits = {"fetched_at": at, "windows": claude_windows(util), "src": "live" if not err else "cache"}
+        else:
+            limits = snapshot
+        if err:
+            limits["live_error"] = err
+        return limits
+
+    return live_limits_all("claude", CLAUDE_PROFILES, fetch, usage_interval)
+
+
+def http_get_json(url, headers, timeout=6):
+    """(payload, error text) -- error is 'HTTP 401' style or the exception name."""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
+            return json.load(resp), None
+    except urllib.error.HTTPError as exc:
+        return None, f"HTTP {exc.code}"
+    except Exception as exc:
+        return None, type(exc).__name__
+
+
+def fetch_codex_limits(codex_home):
+    """Live chatgpt.com/backend-api/wham/usage (what Codex's /status and codex-pick use; no quota).
+
+    Falls back to the newest rollout-file snapshot. A 401 usually just means the
+    access token is stale -- Codex refreshes it on the account's next real use."""
+    error = "not logged in"
+    try:
+        tokens = json.loads((codex_home / "auth.json").read_text()).get("tokens") or {}
+    except (OSError, json.JSONDecodeError):
+        tokens = {}
+    if tokens.get("access_token"):
+        payload, error = http_get_json(CODEX_USAGE_URL, {
+            "Authorization": "Bearer " + tokens["access_token"],
+            "chatgpt-account-id": tokens.get("account_id") or "",
+            "User-Agent": "codex-cli",
+        })
+        if payload is not None:
+            rate_limit = payload.get("rate_limit") or {}
+            reached = bool(rate_limit.get("limit_reached")) or rate_limit.get("allowed") is False
+            windows = {}
+            for key in ("primary_window", "secondary_window"):
+                window = rate_limit.get(key)
+                if not isinstance(window, dict) or window.get("used_percent") is None:
+                    continue
+                bucket = "week" if (window.get("limit_window_seconds") or 0) >= 86400 else "5h"
+                windows[bucket] = {
+                    "pct": window["used_percent"],
+                    "resets_at": window.get("reset_at"),
+                    "severity": "exceeded" if reached and window["used_percent"] >= 100 else None,
+                }
+            return {"fetched_at": time.time(), "windows": windows, "src": "live",
+                    "limit_reached": reached}
+    limits = load_codex_limits(codex_home)
+    limits["src"] = "cache" if limits["windows"] else None
+    limits["live_error"] = error
+    return limits
+
+
+def grok_token(grok_home):
+    """(access token, expires_at) from Grok's auth.json, or (None, None)."""
+    try:
+        entries = json.loads((grok_home / "auth.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        return None, None
+    for entry in (entries or {}).values():
+        if isinstance(entry, dict) and entry.get("key"):
+            return entry["key"], parse_iso(entry.get("expires_at"))
+    return None, None
+
+
+def fetch_grok_limits(grok_home):
+    """Live {origin}/billing?format=credits -- the call the CLI itself logs as
+    'billing: fetched credits config' (no quota). An expired token (~6h) is
+    refreshed by Grok itself via `grok models`, which only lists models."""
+    snapshot = load_grok_limits(grok_home)
+    token, expires_at = grok_token(grok_home)
+    error = "not logged in"
+    if token and (expires_at or 0) < time.time() + 60:
+        try:
+            subprocess.run(["grok", "models"], cwd="/tmp", stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=20)
+        except Exception:
+            pass
+        token, expires_at = grok_token(grok_home)
+    if token:
+        payload, error = http_get_json(GROK_BILLING_URL, {"Authorization": "Bearer " + token})
+        config = (payload or {}).get("config") or {}
+        if config.get("creditUsagePercent") is not None:
+            period = config.get("currentPeriod") or {}
+            products = [
+                (u.get("product", "?").replace("Grok", ""), u.get("usagePercent"))
+                for u in config.get("productUsage") or [] if u.get("usagePercent") is not None
+            ]
+            return {
+                "fetched_at": time.time(),
+                "windows": {"week": {
+                    "pct": config["creditUsagePercent"],
+                    "resets_at": parse_iso(period.get("end") or config.get("billingPeriodEnd")),
+                    "severity": None,
+                }},
+                "src": "live",
+                "tier": snapshot.get("tier"),  # tier isn't in the billing payload; last logged one
+                "products": products,
+            }
+        error = error or "no creditUsagePercent"
+    snapshot["src"] = "cache" if snapshot["windows"] else None
+    snapshot["live_error"] = error
+    return snapshot
+
+
+def agy_run(command, timeout=40):
+    """(parsed json, error) for `agy -p <slash command> --output-format json`, run outside any project."""
+    try:
+        proc = subprocess.run(["agy", "-p", command, "--output-format", "json"], cwd="/tmp",
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        return None, "agy not installed"
+    except subprocess.TimeoutExpired:
+        return None, f"agy {command} timed out"
+    try:
+        payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    except (IndexError, json.JSONDecodeError):
+        payload = None
+    if proc.returncode or not payload or payload.get("status") != "SUCCESS":
+        if proc.returncode == 2:
+            return None, "API-key mode (agy-mode api): no account quota"
+        text = ((payload or {}).get("response") or proc.stderr or proc.stdout or "").strip()
+        return None, (text.splitlines() or [f"exit {proc.returncode}"])[-1][:120]
+    return payload, None
+
+
+def agy_email():
+    """Signed-in Google account, from the newest 'authenticated successfully as' log line."""
+    for log in sorted((AGY_HOME / "log").glob("cli-*.log"), reverse=True)[:5]:
+        try:
+            lines = log.read_text(errors="ignore").splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            if "authenticated successfully as " in line:
+                return line.rsplit(" ", 1)[-1].strip()
+    return None
+
+
+def fetch_agy_limits(_home):
+    """Live agy /usage (+ /credits), else the last good result saved in AGY_SNAPSHOT."""
+    with concurrent.futures.ThreadPoolExecutor(2) as ex:
+        usage_f, credits_f = ex.submit(agy_run, "/usage"), ex.submit(agy_run, "/credits")
+        (usage, error), (credits, _) = usage_f.result(), credits_f.result()
+    if usage:
+        groups = {}
+        for group in ((usage.get("command") or {}).get("data") or {}).get("groups") or []:
+            windows = {}
+            for b in group.get("buckets") or []:
+                if b.get("remaining_fraction") is None:
+                    continue
+                reset = parse_iso(b.get("reset_time"))
+                windows["week" if b.get("window") == "weekly" else "5h"] = {
+                    "pct": round((1 - b["remaining_fraction"]) * 100, 1),
+                    "resets_at": reset if reset and reset > 0 else None,  # 1970 = window never started
+                    "severity": "exceeded" if b["remaining_fraction"] <= 0 else None,
+                }
+            groups[group.get("name") or "?"] = {"windows": windows, "models": group.get("description") or ""}
+        credits_left = None
+        for line in ((credits or {}).get("response") or "").splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[0].lower().startswith("remaining credits"):
+                credits_left = parts[1].strip()
+        limits = {"fetched_at": time.time(), "groups": groups, "credits": credits_left, "src": "live"}
+        try:
+            AGY_SNAPSHOT.parent.mkdir(parents=True, exist_ok=True)
+            AGY_SNAPSHOT.write_text(json.dumps(limits))
+        except OSError:
+            pass
+        return limits
+    try:
+        limits = json.loads(AGY_SNAPSHOT.read_text())
+        limits["src"] = "cache"
+    except (OSError, json.JSONDecodeError):
+        limits = {"fetched_at": None, "groups": {}, "src": None}
+    limits["live_error"] = error
+    return limits
+
+
+def tail_last_rate_limits(path, chunk=131072, needle=b'"rate_limits"'):
+    """Newest JSONL record in `path` containing `needle`, read backwards.
+
+    Rollout files can be tens of MB and the interesting record is always near the
+    end, so this walks the file from the tail instead of parsing the whole thing."""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            pos = size
+            tail = b""
+            while pos > 0:
+                step = min(chunk, pos)
+                pos -= step
+                fh.seek(pos)
+                tail = fh.read(step) + tail
+                lines = tail.split(b"\n")
+                # the first fragment may be a partial line unless we reached the start
+                candidates = lines if pos == 0 else lines[1:]
+                for line in reversed(candidates):
+                    if needle not in line:
+                        continue
+                    try:
+                        return json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                tail = lines[0]
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def load_codex_limits(codex_home):
+    """Real rate-limit usage from the newest token_count events in rollout files."""
+    sessions_dir = codex_home / "sessions"
+    if not sessions_dir.exists():
+        return {"fetched_at": None, "windows": {}}
+
+    try:
+        files = sorted(
+            sessions_dir.glob("*/*/*/*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True
+        )[:CODEX_ROLLOUTS_SCANNED]
+    except OSError:
+        return {"fetched_at": None, "windows": {}}
+
+    windows = {}
+    newest = None
+    for path in files:
+        record = tail_last_rate_limits(path)
+        if not record:
+            continue
+        rate_limits = (record.get("payload") or {}).get("rate_limits") or {}
+        # other limit_ids are per-model side limits (e.g. the Spark cap); the main
+        # account limits are the ones the TUI shows first
+        if rate_limits.get("limit_id") not in (None, "codex"):
+            continue
+        stamp = parse_iso(record.get("timestamp"))
+        if stamp is None:
+            continue
+        newest = stamp if newest is None else max(newest, stamp)
+        for key in ("primary", "secondary"):
+            window = rate_limits.get(key)
+            if not isinstance(window, dict) or window.get("used_percent") is None:
+                continue
+            minutes = window.get("window_minutes") or 0
+            bucket = "week" if minutes >= 1440 else "5h"
+            if bucket in windows and windows[bucket]["stamp"] >= stamp:
+                continue
+            resets_at = window.get("resets_at")
+            if resets_at is None and window.get("resets_in_seconds") is not None:
+                resets_at = stamp + window["resets_in_seconds"]
+            windows[bucket] = {
+                "pct": window["used_percent"],
+                "resets_at": resets_at,
+                "severity": None,
+                "scoped": False,
+                "scope_label": None,
+                "stamp": stamp,
+            }
+    return {"fetched_at": newest, "windows": windows}
+
+
+# ------------------------------------------------------------- token totals
+
+
+def compute_claude_today_tokens(config_dir):
+    """Sum today's token usage straight from the session transcripts (JSONL).
+
+    stats-cache.json's dailyModelTokens is only recomputed occasionally (we saw
+    it a full day stale), so it can show 0 for a profile that's actively being
+    used right now. Transcripts are written live, so this reflects "today" for
+    real. Only files touched today are opened, so this stays fast."""
+    projects_dir = config_dir / "projects"
+    if not projects_dir.exists():
+        return 0
+
+    midnight = datetime.datetime.combine(datetime.date.today(), datetime.time.min).timestamp()
+    today = datetime.date.today()
+    total = 0
+    for jsonl_path in projects_dir.glob("*/*.jsonl"):
+        try:
+            if jsonl_path.stat().st_mtime < midnight:
+                continue
+            with jsonl_path.open() as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if entry.get("type") != "assistant":
+                        continue
+                    ts = entry.get("timestamp")
+                    if not ts:
+                        continue
+                    try:
+                        dt = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone()
+                    except ValueError:
+                        continue
+                    if dt.date() != today:
+                        continue
+                    usage = (entry.get("message") or {}).get("usage") or {}
+                    total += (
+                        usage.get("input_tokens", 0)
+                        + usage.get("output_tokens", 0)
+                        + usage.get("cache_read_input_tokens", 0)
+                        + usage.get("cache_creation_input_tokens", 0)
+                    )
+        except OSError:
+            continue
+    return total
+
+
+def load_claude_profile(config_dir, limits):
+    config_dir = config_dir or (HOME / ".claude")
+    stats_path = config_dir / "stats-cache.json"
+    if not stats_path.exists():
+        return {"exists": False, "limits": limits}
+
+    try:
+        data = json.loads(stats_path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        return {"exists": True, "error": str(exc), "limits": limits}
+
+    model_usage = data.get("modelUsage", {}) or {}
+    total_tokens = 0
+    cost = 0.0
+    priced_tokens = 0
+    for model, u in model_usage.items():
+        tok = (
+            u.get("inputTokens", 0)
+            + u.get("outputTokens", 0)
+            + u.get("cacheReadInputTokens", 0)
+            + u.get("cacheCreationInputTokens", 0)
+        )
+        total_tokens += tok
+        rates = price_for_model(model)
+        if rates:
+            cost += (
+                u.get("inputTokens", 0) * rates["input"]
+                + u.get("outputTokens", 0) * rates["output"]
+                + u.get("cacheReadInputTokens", 0) * rates["cache_read"]
+                + u.get("cacheCreationInputTokens", 0) * rates["cache_write"]
+            ) / 1_000_000
+            priced_tokens += tok
+
+    return {
+        "exists": True,
+        "total_tokens": total_tokens,
+        "today_tokens": compute_claude_today_tokens(config_dir),
+        "cost_usd": cost if priced_tokens else None,
+        "limits": limits,
+    }
+
+
+def load_codex_profile(codex_home, limits):
+    db_path = codex_home / "state_5.sqlite"
+    if not db_path.exists():
+        return {"exists": False, "limits": limits}
+
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+        cur = con.cursor()
+        cur.execute("SELECT COUNT(*), COALESCE(SUM(tokens_used), 0) FROM threads")
+        total_count, total_tokens = cur.fetchone()
+
+        midnight = datetime.datetime.combine(datetime.date.today(), datetime.time.min).timestamp()
+        cur.execute(
+            "SELECT COALESCE(SUM(tokens_used), 0) FROM threads WHERE created_at >= ?",
+            (midnight,),
+        )
+        (today_tokens,) = cur.fetchone()
+        con.close()
+    except sqlite3.OperationalError as exc:
+        return {"exists": True, "error": str(exc), "limits": limits}
+
+    return {
+        "exists": True,
+        "total_tokens": total_tokens,
+        "today_tokens": today_tokens,
+        "sessions": total_count,
+        "limits": limits,
+    }
+
+
+def check_grok_auth(grok_home):
+    """Grok has no `auth status` subcommand, so read auth.json directly.
+
+    Logged in = an OIDC entry with a refresh_token. Its `expires_at` is the
+    short-lived access token (~6h) that the CLI refreshes lazily on next use,
+    so like Codex's `exp` it is deliberately not treated as "expired"."""
+    auth_path = grok_home / "auth.json"
+    if not auth_path.exists():
+        return {"status": "LOGGED OUT"}
+    try:
+        entries = json.loads(auth_path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        return {"status": "ERROR", "detail": f"auth.json: {exc}"}
+    for entry in (entries or {}).values():
+        if isinstance(entry, dict) and entry.get("refresh_token"):
+            created = parse_iso(entry.get("create_time"))
+            return {
+                "status": "OK",
+                "email": entry.get("email"),
+                "login_age": time.time() - created if created else None,
+            }
+    return {"status": "LOGGED OUT"}
+
+
+def load_grok_limits(grok_home):
+    """Weekly credit usage from the CLI's own 'billing: fetched credits config' log line."""
+    record = tail_last_rate_limits(
+        grok_home / "logs" / "unified.jsonl", needle=b'"billing: fetched credits config"'
+    )
+    if not record:
+        return {"fetched_at": None, "windows": {}, "tier": None}
+    ctx = record.get("ctx") or {}
+    config = ctx.get("config") or {}
+    period = config.get("currentPeriod") or {}
+    windows = {}
+    if config.get("creditUsagePercent") is not None:
+        windows["week"] = {
+            "pct": config["creditUsagePercent"],
+            "resets_at": parse_iso(period.get("end") or config.get("billingPeriodEnd")),
+            "severity": None,
+            "scoped": False,
+            "scope_label": None,
+        }
+    return {"fetched_at": parse_iso(record.get("ts")), "windows": windows, "tier": ctx.get("subscriptionTier")}
+
+
+_grok_turn_cache = {}  # updates.jsonl path -> (mtime, size, [(timestamp, tokens, ticks), ...])
+
+
+def grok_session_turns(path):
+    """(timestamp, totalTokens, costUsdTicks) for every turn_completed in one session.
+
+    Cached on (mtime, size) so the 10s refresh only re-reads sessions that changed."""
+    try:
+        st = path.stat()
+    except OSError:
+        return []
+    cached = _grok_turn_cache.get(path)
+    if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
+        return cached[2]
+    turns = []
+    try:
+        with path.open("rb") as fh:
+            for line in fh:
+                if b'"turn_completed"' not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                update = (entry.get("params") or {}).get("update") or {}
+                if update.get("sessionUpdate") != "turn_completed":
+                    continue
+                usage = update.get("usage") or {}
+                turns.append((entry.get("timestamp") or 0, usage.get("totalTokens", 0), usage.get("costUsdTicks", 0)))
+    except OSError:
+        return []
+    _grok_turn_cache[path] = (st.st_mtime, st.st_size, turns)
+    return turns
+
+
+def load_grok_profile(grok_home, limits):
+    sessions_dir = grok_home / "sessions"
+    if not sessions_dir.exists():
+        return {"exists": False, "limits": limits}
+
+    midnight = datetime.datetime.combine(datetime.date.today(), datetime.time.min).timestamp()
+    total_tokens = today_tokens = ticks = sessions = 0
+    for path in sessions_dir.glob("*/*/updates.jsonl"):
+        turns = grok_session_turns(path)
+        if turns:
+            sessions += 1
+        for ts, tok, cost in turns:
+            total_tokens += tok
+            ticks += cost
+            if ts >= midnight:
+                today_tokens += tok
+
+    return {
+        "exists": True,
+        "total_tokens": total_tokens,
+        "today_tokens": today_tokens,
+        "cost_usd": ticks * GROK_USD_PER_TICK,
+        "sessions": sessions,
+        "limits": limits,
+    }
+
+
+LEGEND = (
+    '"week limit" = % of the weekly rate-limit window already USED (left = 100 - this), then the time\n'
+    "until that window resets. Green < 50%, yellow 50-79%, red >= 80%.\n"
+    "Each is fetched live every --usage-interval seconds (no quota): Claude /api/oauth/usage, Codex\n"
+    "wham/usage, Grok /v1/billing, agy /usage. If that fails, the snapshot the CLI wrote itself is used\n"
+    "(src=cache, reason at the end of the row). \"as of\" = age of the data; a snapshot only moves when\n"
+    "the account is used, and one older than its window's reset is shown as 0% (dimmed).\n"
+    "Only all-models limits count (as in claude-pick); a model-only weekly cap is noted in brackets.\n"
+    "auth is live from `claude auth status` / `codex login status`, cached for --auth-interval\n"
+    "({auth_interval:.0f}s). LOGGED OUT = the account needs to sign in again.\n"
+    "today/total tokens are local counters; Claude cost is an estimate from PRICING_PER_MTOK in this\n"
+    "script, not a bill. Codex has no input/output split, so no $ is shown. Grok cost is the CLI's own\n"
+    "per-turn costUsdTicks (API-equivalent $, not what the subscription bills).\n"
+    "agy rows = Antigravity CLI quota groups; week limit = weekly group quota, the 5h window is in the\n"
+    "note, plan = remaining credits."
+)
+
+
+def new_row(name, auth, limits, now):
+    """Row skeleton shared by every section: profile/auth, limit + src cells, notes.
+
+    `values` are the display strings (terminal and GUI both use them), `colors` the
+    semantic color per cell, `limits` the raw {pct, left, color, resets_at} per window
+    for anything that wants to draw a real meter."""
+    row = {
+        "values": {"profile": name, "auth": auth["status"]},
+        "colors": {"auth": status_color(auth["status"])},
+        "limits": {},
+        "notes": [],
+        "src": limits.get("src"),
+    }
+    windows = limits.get("windows") or {}
+    for label, bucket in (("week limit", "week"),):  # 5h limit removed by Anthropic/OpenAI; not shown
+        info = limit_info(windows.get(bucket), now)
+        if info:
+            row["limits"][bucket] = info
+            row["values"][label], row["colors"][label] = limit_cell(info)
+    fetched_at = limits.get("fetched_at")
+    if fetched_at:
+        row["values"]["as of"] = fmt_delta(max(0, now - fetched_at))  # live fetch can land after `now`
+        row["colors"]["as of"] = "dim" if now - fetched_at > 6 * 3600 else None
+    row["values"]["src"] = limits.get("src") or "-"
+    row["colors"]["src"] = "green" if limits.get("src") == "live" else "yellow"
+    if limits.get("live_error"):
+        row["notes"].append(limits["live_error"])
+    return row
+
+
+def finish_row(row, auth):
+    """An auth error replaces every other note (nothing else on the row is trustworthy)."""
+    if auth.get("detail"):
+        row["notes"] = [auth["detail"]]
+    row["note"] = "; ".join(row["notes"])
+    return row
+
+
+def claude_login_argv(config_dir):
+    """Terminal command that signs this account in again (the page's Re-login button)."""
+    env = ["-u", "CLAUDE_CONFIG_DIR"] if config_dir is None else [f"CLAUDE_CONFIG_DIR={config_dir}"]
+    return ["env", *env, "claude", "auth", "login", "--claudeai"]
+
+
+def codex_login_argv(codex_home):
+    return ["env", f"CODEX_HOME={codex_home}", "codex", "login", "--device-auth"]
+
+
+def collect_claude(now, auth_interval, usage_interval):
+    claude_limits = load_claude_limits_all(usage_interval)
+    rows, grand_tokens, grand_cost, any_cost = [], 0, 0.0, False
+    for name, cfg in CLAUDE_PROFILES.items():
+        a = get_auth(name, "claude", cfg, auth_interval)
+        p = load_claude_profile(cfg, claude_limits[name])
+        limits = p.get("limits") or {}
+        row = new_row(name, a, limits, now)
+        row["fix"] = claude_login_argv(cfg)
+        scoped = (limits.get("windows") or {}).get("scoped")
+        if scoped and not (scoped["resets_at"] and scoped["resets_at"] <= now):
+            row["notes"].append(f"{scoped['label']} weekly {scoped['pct']:.0f}%")
+            row["scoped"] = {"label": scoped["label"], "pct": scoped["pct"], "resets_at": scoped["resets_at"]}
+        if not a.get("detail"):
+            row["values"]["email"] = a.get("email") or "-"
+            row["values"]["plan"] = a.get("plan") or "-"
+            if p.get("error"):
+                row["notes"] = [f"usage error: {p['error']}"]
+            elif p.get("exists"):
+                grand_tokens += p["total_tokens"]
+                if p["cost_usd"] is not None:
+                    grand_cost += p["cost_usd"]
+                    any_cost = True
+                row["values"]["today"] = fmt_tokens(p["today_tokens"])
+                row["values"]["total"] = fmt_tokens(p["total_tokens"])
+                row["values"]["cost"] = fmt_usd(p["cost_usd"])
+        rows.append(finish_row(row, a))
+    total = {"profile": "TOTAL", "total": fmt_tokens(grand_tokens), "cost": fmt_usd(grand_cost if any_cost else None)}
+    section = {"key": "claude", "host": "local", "title": "CLAUDE CODE PROFILES", "columns": CLAUDE_COLUMNS, "rows": rows,
+               "total": total}
+    if len(CLAUDE_PROFILES) > 1:
+        section["pick"] = claude_pick_now(claude_limits, rows, now)
+    return section
+
+
+def claude_pick_now(claude_limits, rows, now):
+    """What a bare `claude` would run as right now -- claude-pick's own rule, fed the limits
+    already fetched above (no extra API calls). Signed-out accounts are left out."""
+    try:
+        cp = claude_pick()
+        signed_in = {r["values"]["profile"]: r["values"].get("email") for r in rows if r["values"].get("auth") == "OK"}
+        pick_rows = []
+        for name in CLAUDE_PROFILES:
+            limits = claude_limits.get(name) or {}
+            windows = limits.get("windows") or {}
+            if name not in signed_in or not limits.get("src"):
+                continue
+            row = {"name": name, "email": signed_in[name], "src": limits["src"]}
+            w = windows.get("week")
+            rolled = w and w.get("resets_at") and w["resets_at"] <= now
+            row["week"] = None if not w else (0 if rolled else w["pct"])
+            row["week_reset"] = w.get("resets_at") if row["week"] else None
+            pick_rows.append(row)
+        name, why = cp.pick_by_usage(pick_rows)
+        eligible = [r["name"] for r in pick_rows if (r["week"] or 0) < cp.MAX_WEEK]
+        return {"name": name, "why": why, "eligible": eligible}
+    except Exception as exc:
+        return {"name": None, "why": f"claude-pick error: {exc}"}
+
+
+def collect_codex(now, auth_interval, usage_interval):
+    codex_limits = live_limits_all("codex", CODEX_PROFILES, fetch_codex_limits, usage_interval)
+    rows, grand_tokens = [], 0
+    for name, codex_home in CODEX_PROFILES.items():
+        a = get_auth(name, "codex", codex_home, auth_interval)
+        p = load_codex_profile(codex_home, codex_limits[name])
+        limits = p.get("limits") or {}
+        row = new_row(name, a, limits, now)
+        row["fix"] = codex_login_argv(codex_home)
+        if limits.get("limit_reached"):
+            row["notes"].append("LIMIT REACHED")
+        if not a.get("detail"):
+            row["values"]["email"] = a.get("email") or "-"
+            row["values"]["plan"] = a.get("plan") or "-"
+            row["values"]["login age"] = fmt_delta(a.get("login_age"))
+            row["values"]["refreshed"] = fmt_delta(a.get("refreshed_ago"))
+            if p.get("error"):
+                row["notes"] = [f"usage error: {p['error']}"]
+            elif p.get("exists"):
+                grand_tokens += p["total_tokens"]
+                row["values"]["today"] = fmt_tokens(p["today_tokens"])
+                row["values"]["total"] = fmt_tokens(p["total_tokens"])
+                row["values"]["sessions"] = p["sessions"]
+        rows.append(finish_row(row, a))
+    total = {"profile": "TOTAL", "total": fmt_tokens(grand_tokens)}
+    section = {"key": "codex", "host": "local", "title": "CODEX CLI PROFILES", "columns": CODEX_COLUMNS, "rows": rows,
+               "total": total}
+    if len(CODEX_PROFILES) > 1:
+        section["pick"] = codex_pick_now(codex_limits, rows, now)
+    return section
+
+
+_codex_pick = None
+
+
+def codex_pick_now(codex_limits, rows, now):
+    """What a bare `codex` would run as right now -- codex-pick's own choose(), fed the limits
+    already fetched above (no extra API calls)."""
+    global _codex_pick
+    try:
+        if _codex_pick is None:
+            from importlib.machinery import SourceFileLoader
+            from importlib.util import module_from_spec, spec_from_loader
+            loader = SourceFileLoader("codex_pick", str(CODEX_PICK_PATH))
+            module = module_from_spec(spec_from_loader("codex_pick", loader))
+            loader.exec_module(module)
+            _codex_pick = module
+        cp = _codex_pick
+        by_name = {r["values"]["profile"]: r["values"] for r in rows}
+        pick_rows = {}
+        for name in CODEX_PROFILES:
+            limits = codex_limits.get(name) or {}
+            week = (limits.get("windows") or {}).get("week")
+            values = by_name.get(name) or {}
+            if values.get("auth") != "OK" or not week:
+                continue
+            rolled = week.get("resets_at") and week["resets_at"] <= now
+            pick_rows[name] = {
+                "auth": {"plan": values.get("plan"), "email": values.get("email")},
+                "usage": {"week": 0 if rolled else week["pct"], "week_reset": None if rolled else week.get("resets_at"),
+                          "limit_reached": bool(limits.get("limit_reached")) and not rolled},
+            }
+        name = cp.choose(pick_rows)
+        eligible = [n for n, r in pick_rows.items() if cp.usable(r)]
+        if name is None:
+            return {"name": None, "why": "no account has usage left (or its plan is not in codex_pick_plans)",
+                    "eligible": eligible}
+        r = pick_rows[name]
+        return {"name": name, "why": f"{r['auth']['email']} · {cp.explain(r['usage'])}", "eligible": eligible}
+    except Exception as exc:
+        return {"name": None, "why": f"codex-pick error: {exc}"}
+
+
+def collect_grok(now, usage_interval):
+    grok_limits = live_limits_all("grok", GROK_PROFILES, fetch_grok_limits, usage_interval)
+    rows, grand_tokens, grand_cost = [], 0, 0.0
+    for name, grok_home in GROK_PROFILES.items():
+        a = check_grok_auth(grok_home)  # local file read, cheap enough to skip the auth cache
+        p = load_grok_profile(grok_home, grok_limits[name])
+        limits = p.get("limits") or {}
+        row = new_row(name, a, limits, now)
+        row["values"]["plan"] = limits.get("tier") or "-"
+        if limits.get("products"):
+            row["notes"].append(" · ".join(f"{prod} {pct:.0f}%" for prod, pct in limits["products"]))
+        if not a.get("detail"):
+            row["values"]["email"] = a.get("email") or "-"
+            if p.get("exists"):
+                grand_tokens += p["total_tokens"]
+                grand_cost += p["cost_usd"]
+                row["values"]["today"] = fmt_tokens(p["today_tokens"])
+                row["values"]["total"] = fmt_tokens(p["total_tokens"])
+                row["values"]["cost"] = fmt_usd(p["cost_usd"])
+                row["values"]["sessions"] = p["sessions"]
+        rows.append(finish_row(row, a))
+    total = {"profile": "TOTAL", "total": fmt_tokens(grand_tokens), "cost": fmt_usd(grand_cost)}
+    return {"key": "grok", "host": "local", "title": "GROK BUILD PROFILES", "columns": GROK_COLUMNS, "rows": rows, "total": total}
+
+
+def collect_agy(now, usage_interval):
+    limits = live_limits_all("agy", {"agy": AGY_HOME}, fetch_agy_limits, usage_interval)["agy"]
+    groups = limits.get("groups") or {}
+    email = agy_email()
+    rows = []
+    for name, prefix in AGY_GROUPS:
+        group_name = next((g for g in groups if g.lower().startswith(prefix.lower())), None)
+        group = groups.get(group_name) or {}
+        row_limits = {"windows": group.get("windows") or {}, "fetched_at": limits.get("fetched_at"),
+                      "src": limits.get("src") if group else None, "live_error": limits.get("live_error")}
+        if limits.get("src") == "live" or groups:
+            auth = {"status": "OK"}
+        elif "API-key mode" in (limits.get("live_error") or ""):
+            auth = {"status": "API KEY"}
+        else:
+            auth = {"status": "ERROR"}
+        row = new_row(name, auth, row_limits, now)
+        row["values"]["email"] = email or "-"
+        row["values"]["plan"] = f"{limits['credits']} credits" if limits.get("credits") else "-"
+        five = limit_info((group.get("windows") or {}).get("5h"), now)
+        if five:
+            row["notes"].insert(0, f"5h: {five['pct']}% used" + (f", resets in {five['left']}" if five["left"] != "-" else ""))
+        if group_name:
+            row["notes"].append(group_name)
+        rows.append(finish_row(row, auth))
+    ok = sum(r["values"]["auth"] == "OK" for r in rows)
+    return {"key": "agy", "host": "local", "title": "ANTIGRAVITY CLI (agy)", "columns": AGY_COLUMNS, "rows": rows,
+            "total": {"profile": f"{ok}/{len(rows)} OK"}}
+
+
+def collect(auth_interval, usage_interval):
+    """Everything both front-ends show: {generated_at, sections: [...]}."""
+    now = time.time()
+    sections = []
+    if CLAUDE_PROFILES:
+        sections.append(collect_claude(now, auth_interval, usage_interval))
+    if CODEX_PROFILES:
+        sections.append(collect_codex(now, auth_interval, usage_interval))
+    if GROK_PROFILES:
+        sections.append(collect_grok(now, usage_interval))
+    if aiuse_config.agy_enabled():
+        sections.append(collect_agy(now, usage_interval))
+    return {"generated_at": now, "sections": sections}
+
+
+def render(data, auth_interval, color):
+    stamp = datetime.datetime.fromtimestamp(data["generated_at"]).strftime("%Y-%m-%d %H:%M:%S")
+    term_width = shutil.get_terminal_size((160, 40)).columns
+    lines = [f"AI CLI usage + auth dashboard -- {stamp}  (Ctrl+C to quit)"]
+    if not data["sections"]:
+        lines += ["", f"No Claude Code, Codex, Grok or agy accounts found. See {aiuse_config.PATH}."]
+    for section in data["sections"]:
+        columns = fit_columns(section["columns"], term_width)
+        header = make_header(columns)
+        lines += ["", section["title"], header, "-" * len(header)]
+        for row in section["rows"]:
+            note = f"  ({row['note']})" if row["note"] else ""
+            lines.append(make_row(columns, row["values"], row["colors"], color) + note)
+        lines.append("-" * len(header))
+        lines.append(make_row(columns, total_values(columns, section["total"]), {}, color))
+        if section.get("pick"):
+            pick = section["pick"]
+            label = f"\x1b[1;32m{pick['name']}\x1b[0m" if color and pick["name"] else (pick["name"] or "?")
+            tool = section["key"]
+            lines.append(f"▶ bare `{tool}` ({tool}-pick) would run: {label}  ({pick['why']})")
+    lines += ["", LEGEND.replace("{auth_interval:.0f}", f"{auth_interval:.0f}")]
+    return "\n".join(lines)
+
+
+def launch_gui():
+    """Open the aiuse-gui window detached, or raise it if one is already running."""
+    pid_file = HOME / ".cache" / "aiuse-gui.pid"
+    try:
+        pid = int(pid_file.read_text().strip())
+        os.kill(pid, signal.SIGUSR1)  # running window brings itself to the front
+        print("AI Usage window is already open -- brought it to the front.")
+        return
+    except (OSError, ValueError):
+        pass
+    log = HOME / "Library" / "Logs" / "aiuse-gui.log"
+    gui = Path(__file__).resolve().parent / "aiuse-gui"
+    with open(log, "a") as fh:
+        subprocess.Popen([sys.executable, str(gui)], stdin=subprocess.DEVNULL, stdout=fh, stderr=fh,
+                         start_new_session=True)
+    print(f"Opened the AI Usage window (terminal view: aiuse --term, log: {log})")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--interval", type=float, default=10.0, help="screen refresh seconds (default: 10)")
+    parser.add_argument(
+        "--auth-interval",
+        type=float,
+        default=60.0,
+        help="how often to re-run the live auth-status check per profile, in seconds (default: 60)",
+    )
+    parser.add_argument(
+        "--usage-interval",
+        type=float,
+        default=300.0,
+        help="how often to re-fetch live Claude usage per account, in seconds (default: 300)",
+    )
+    parser.add_argument("--once", action="store_true", help="print one snapshot and exit")
+    parser.add_argument("--no-color", action="store_true", help="disable ANSI colors")
+    parser.add_argument("--gui", action="store_true", help="open the macOS window (default when run as `aiuse`)")
+    parser.add_argument("--term", action="store_true", help="terminal view even when run as `aiuse`")
+    args = parser.parse_args()
+
+    if args.gui or (Path(sys.argv[0]).name == "aiuse" and not (args.term or args.once)):
+        return launch_gui()
+
+    color = not args.no_color and sys.stdout.isatty()
+    try:
+        while True:
+            sys.stdout.write("\x1b[2J\x1b[H")
+            data = collect(args.auth_interval, args.usage_interval)
+            sys.stdout.write(render(data, args.auth_interval, color) + "\n")
+            sys.stdout.flush()
+            if args.once:
+                break
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        print("\nExiting.")
+
+
+if __name__ == "__main__":
+    main()

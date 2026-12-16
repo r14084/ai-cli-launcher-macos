@@ -1,0 +1,15 @@
+{
+  "claude": {
+    "claude-1": null,
+    "claude-2": "~/.claude-2"
+  },
+  "codex": {
+    "codex-1": "~/.codex",
+    "codex-2": "~/.codex-2"
+  },
+  "grok": {
+    "grok": "~/.grok"
+  },
+  "agy": true,
+  "codex_pick_plans": null
+}

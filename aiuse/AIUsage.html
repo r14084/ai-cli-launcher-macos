@@ -1,0 +1,389 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<style>
+:root {
+  color-scheme: light dark;
+  --text-primary: #0b0b0b; --text-secondary: #52514e; --text-muted: #77766f;
+  --rule: rgba(11,11,11,.08); --ring: rgba(11,11,11,.10); --row-hover: rgba(11,11,11,.03);
+  --card: rgba(255,255,255,.62); --card-solid: #fbfbfa; --chip: rgba(11,11,11,.06);
+  --accent: #2a78d6; --warning: #c98a00; --warning-fill: #fab219; --critical: #d03b3b; --good: #0a8f0a;
+  --good-fill: #0ca30c; --pace: rgba(11,11,11,.55);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text-primary: #f0efec; --text-secondary: #c3c2b7; --text-muted: #8f8e85;
+    --rule: rgba(255,255,255,.07); --ring: rgba(255,255,255,.10); --row-hover: rgba(255,255,255,.035);
+    --card: rgba(30,30,29,.58); --card-solid: #1f1f1e; --chip: rgba(255,255,255,.08);
+    --accent: #3987e5; --warning: #fab219; --warning-fill: #fab219; --critical: #e25555; --good: #2fbf2f;
+    --good-fill: #0ca30c; --pace: rgba(255,255,255,.6);
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: transparent; }
+html { overflow-x: hidden; }
+body {
+  font: 13px/1.35 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+  color: var(--text-primary); padding: 2px 18px 18px; -webkit-user-select: none; cursor: default;
+}
+/* account rows/notes can be drag-selected and copied (⌘C); header, tabs and buttons stay unselectable */
+#root { -webkit-user-select: text; cursor: auto; }
+#root button, #root .chip { -webkit-user-select: none; }
+button.fix { margin-top: 5px; font-size: 11px; padding: 3px 9px; color: #fff; background: var(--accent); }
+button.fix:hover { color: #fff; background: color-mix(in srgb, var(--accent) 85%, #fff 15%); }
+::selection { background: color-mix(in srgb, var(--accent) 45%, transparent); }
+.num, .pct, .reset, .stamp, .spare { font-variant-numeric: tabular-nums; }
+
+/* ---------------------------------------------------------------- header */
+header { display: flex; align-items: center; gap: 12px; margin: 0 0 14px; min-height: 30px; }
+header h1 { display: flex; align-items: center; gap: 7px; font-size: 15px; font-weight: 650; margin: 0; white-space: nowrap; }
+header h1 svg { width: 18px; height: 18px; flex: none; }
+header .spacer { flex: 1; }
+.stamp { color: var(--text-muted); font-size: 11.5px; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
+.stamp .ring { width: 12px; height: 12px; flex: none; }
+.stamp .ring circle { fill: none; stroke-width: 2.4; }
+.stamp .ring .bg { stroke: var(--chip); }
+.stamp .ring .fg { stroke: var(--text-muted); stroke-linecap: round; transform: rotate(-90deg); transform-origin: center; }
+.btns { display: inline-flex; gap: 4px; }
+button {
+  font: inherit; font-size: 12px; color: var(--text-secondary); background: var(--chip);
+  border: 0; border-radius: 7px; padding: 4px 10px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+}
+button:hover { color: var(--text-primary); background: color-mix(in srgb, var(--chip) 100%, var(--text-primary) 6%); }
+button svg { width: 13px; height: 13px; flex: none; }
+button.on { background: var(--accent); color: #fff; }
+button.busy svg { animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.tabs[hidden] { display: none; }
+.tabs { display: inline-flex; background: var(--chip); border-radius: 8px; padding: 2px; gap: 2px; }
+.tabs button { background: transparent; padding: 3px 12px; border-radius: 6px; white-space: nowrap; }
+.tabs button.sel { background: var(--card-solid); color: var(--text-primary); font-weight: 600;
+  box-shadow: 0 0 0 .5px var(--ring), 0 1px 2px rgba(0,0,0,.10); }
+.badge { display: inline-block; min-width: 16px; padding: 0 4px; border-radius: 8px; background: var(--critical);
+  color: #fff; font-size: 10px; font-weight: 700; line-height: 15px; text-align: center; }
+.badge.ok { background: transparent; color: var(--good); padding: 0; min-width: 0; }
+.error { color: var(--critical); font-size: 12px; margin: 0 0 12px; white-space: pre-wrap; }
+
+/* ---------------------------------------------------------------- provider card */
+section { background: var(--card); border-radius: 12px; margin-bottom: 14px; box-shadow: 0 0 0 .5px var(--ring); overflow: hidden; }
+.head { display: flex; align-items: center; gap: 10px; padding: 11px 14px 9px; flex-wrap: wrap; row-gap: 4px; }
+.head h2 { font-size: 13.5px; font-weight: 650; margin: 0; white-space: nowrap; }
+.head .meta { color: var(--text-muted); font-size: 12px; white-space: nowrap; }
+.head .spacer { flex: 1; }
+.head .totals { color: var(--text-muted); font-size: 12px; white-space: nowrap; }
+.head .totals b { color: var(--text-secondary); font-weight: 600; }
+.flag { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; font-weight: 600; white-space: nowrap;
+  padding: 1px 7px; border-radius: 10px; }
+.flag.crit { color: var(--critical); background: color-mix(in srgb, var(--critical) 12%, transparent); }
+.flag.warn { color: var(--warning); background: color-mix(in srgb, var(--warning-fill) 16%, transparent); }
+
+.pick { display: flex; align-items: center; gap: 8px; margin: 0 14px 10px; padding: 7px 11px; border-radius: 9px;
+  background: color-mix(in srgb, var(--good-fill) 9%, transparent); box-shadow: inset 0 0 0 .5px color-mix(in srgb, var(--good-fill) 30%, transparent);
+  font-size: 12.5px; white-space: nowrap; overflow: hidden; }
+.pick .lbl { color: var(--text-muted); }
+.pick .lbl code { font: 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text-secondary); }
+.pick .arrow { color: var(--good); font-weight: 700; }
+.pick b { font-weight: 650; }
+.pick .why { color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; }
+.pick.none { background: color-mix(in srgb, var(--critical) 10%, transparent); box-shadow: none; color: var(--critical); }
+
+/* ---------------------------------------------------------------- account table */
+table { width: 100%; border-collapse: collapse; }
+th { text-align: left; font-weight: 500; font-size: 11px; color: var(--text-muted); padding: 0 10px 6px; white-space: nowrap; }
+th:first-child, td:first-child { padding-left: 14px; }
+th:last-child, td:last-child { padding-right: 14px; }
+td { padding: 8px 10px; border-top: 1px solid var(--rule); vertical-align: middle; white-space: nowrap; }
+tr.row:hover td { background: var(--row-hover); }
+th.num, td.num { text-align: right; }
+td.num { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+th.c-meter { width: 46%; }
+
+.acct .name { display: flex; align-items: center; gap: 6px; }
+.acct b { font-weight: 600; }
+.acct .email { color: var(--text-muted); font-size: 11px; max-width: 240px; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
+.acct .msg { font-size: 11px; color: var(--text-muted); margin-top: 2px; white-space: normal; max-width: 300px; }
+.acct .msg.warn { color: var(--critical); }
+.tag { font-size: 9.5px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; padding: 1px 5px; border-radius: 4px; }
+.tag.next { color: #fff; background: var(--good-fill); }
+.tag.off { color: var(--text-muted); background: var(--chip); }
+.chip { display: inline-block; background: var(--chip); color: var(--text-secondary); border-radius: 5px; padding: 1px 7px; font-size: 11px; }
+
+tr.picked td { background: color-mix(in srgb, var(--good-fill) 6%, transparent); }
+tr.picked td:first-child { box-shadow: inset 3px 0 0 var(--good-fill); }
+tr.dead td > * { opacity: .5; }
+tr.dead td.acct .msg { opacity: 1; }
+
+/* weekly meter: fill = severity, track = lighter step of the same hue, tick = even pace */
+.meter { display: flex; align-items: center; gap: 10px; }
+.track { --fill: var(--accent); position: relative; flex: 1 1 auto; min-width: 90px; max-width: 320px; height: 8px; border-radius: 4px;
+  background: color-mix(in srgb, var(--fill) 18%, transparent); }
+.track > i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 4px; background: var(--fill); min-width: 0; }
+.track > .pace { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; border-radius: 1px; background: var(--pace); }
+.meter.yellow .track { --fill: var(--warning-fill); }
+.meter.red .track { --fill: var(--critical); }
+.meter.dim .track { --fill: var(--text-muted); opacity: .55; }
+.meter .pct { width: 50px; font-weight: 650; font-size: 13px; }
+.meter.dim .pct { color: var(--text-muted); font-weight: 400; }
+.meter.red .pct .ico { color: var(--critical); }
+.meter.yellow .pct .ico { color: var(--warning); }
+.meter .reset { width: 64px; color: var(--text-muted); font-size: 11px; }
+.sub { display: flex; align-items: center; gap: 6px; margin-top: 5px; font-size: 10.5px; color: var(--text-muted); }
+.sub .mt { width: 54px; height: 4px; border-radius: 2px; position: relative; background: color-mix(in srgb, var(--text-muted) 22%, transparent); }
+.sub .mt i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 2px; background: var(--text-muted); }
+.spare { color: var(--text-secondary); }
+.spare.top { color: var(--good); font-weight: 650; }
+.src { display: inline-flex; align-items: center; gap: 5px; color: var(--text-muted); font-size: 11px; }
+.src i { width: 7px; height: 7px; border-radius: 50%; background: var(--warning-fill); flex: none; }
+.src.live i { background: var(--good-fill); }
+
+.dimtxt { color: var(--text-muted); font-size: 11px; }
+.empty { color: var(--text-muted); padding: 48px 0; text-align: center; }
+
+/* ---------------------------------------------------------------- compact (⌘1) */
+body.compact { padding: 0 12px 12px; }
+body.compact header { margin-bottom: 10px; }
+body.compact .full, body.compact .email, body.compact .msg.info, body.compact .sub, body.compact .src-text,
+body.compact .head .totals, body.compact .pick .why { display: none; }
+body.compact .head { padding: 9px 12px 7px; }
+body.compact .pick { margin: 0 12px 8px; padding: 5px 9px; }
+body.compact td { padding: 6px 8px; }
+body.compact th:first-child, body.compact td:first-child { padding-left: 12px; }
+body.compact th:last-child, body.compact td:last-child { padding-right: 12px; }
+
+/* ---------------------------------------------------------------- narrow windows: drop least important first */
+@media (max-width: 1100px) { .c-sessions, .c-today { display: none; } }
+@media (max-width: 980px)  { .c-total { display: none; } }
+@media (max-width: 860px)  { .c-plan, .c-cost, .head .totals { display: none; } .acct .email { max-width: 170px; } }
+@media (max-width: 740px)  {
+  .acct .email, .msg.info, .src-text, .src-h, .sub { display: none; }
+  td { padding: 6px 7px; } th { padding: 0 7px 6px; }
+  body { padding: 0 12px 12px; }
+  .pick .why { display: none; }
+}
+@media (max-width: 600px)  {
+  .btn-label, .c-spare { display: none; }
+  .meter .reset { width: auto; }
+  .meter { gap: 7px; }
+  .stamp .txt { display: none; }
+}
+@media (max-width: 480px)  {
+  header { flex-wrap: wrap; row-gap: 6px; }
+  .meter .reset { display: none; }
+  td, body.compact td { padding: 6px 5px; }
+  body { padding: 0 8px 8px; }
+}
+</style></head>
+<body>
+<header>
+  <h1><svg viewBox="0 0 18 18" aria-hidden="true"><rect x="1" y="1" width="16" height="16" rx="4" fill="currentColor" opacity=".12"/>
+    <rect x="4" y="5" width="10" height="2" rx="1" fill="#2a78d6"/><rect x="4" y="8" width="7" height="2" rx="1" fill="#fab219"/>
+    <rect x="4" y="11" width="4" height="2" rx="1" fill="#d03b3b"/></svg>AI Usage</h1>
+  <nav class="tabs" id="tabs"></nav>
+  <span class="spacer"></span>
+  <span class="stamp" id="stamp"><svg class="ring" viewBox="0 0 12 12"><circle class="bg" cx="6" cy="6" r="4.6"/>
+    <circle class="fg" id="ring" cx="6" cy="6" r="4.6" stroke-dasharray="28.9" stroke-dashoffset="0"/></svg><span class="txt" id="stamp-txt">loading…</span></span>
+  <span class="btns">
+    <button id="b-refresh" title="Fetch live usage now (⌘R)"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M13.6 2.2v3h-3"/></svg><span class="btn-label">Refresh</span></button>
+    <button id="b-compact" title="Small window: meters only (⌘1)"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 5h10M3 8h10M3 11h6"/></svg><span class="btn-label">Compact</span></button>
+    <button id="b-pin" title="Keep this window above other windows (⌘T)"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2.5h4l-.5 4 2 2v1.2H4.5V8.5l2-2z"/><path d="M8 9.7v3.8"/></svg><span class="btn-label">Pin</span></button>
+  </span>
+</header>
+<div id="error" class="error" hidden></div>
+<main id="root"><div class="empty">Fetching usage…</div></main>
+<script>
+const post = (msg) => window.webkit.messageHandlers.aiuse.postMessage(msg);
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const TITLES = { claude: "Claude Code", codex: "Codex CLI", grok: "Grok Build", agy: "Antigravity (agy)" };
+const PICK_CMD = { claude: "claude", codex: "codex" };
+const SKIP_WHY = { claude: "claude-pick skips accounts at 95%+ weekly",
+  codex: "codex-pick skips this account: its plan is not in codex_pick_plans, or it is at 95%+ weekly / limit reached" };
+// Re-login: the page only names the row; the native side runs that row's own "fix" command
+// from the dashboard's data, so the page can never choose what runs in Terminal.
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("button.fix");
+  if (b) post({type: "fix", section: b.dataset.section, profile: b.dataset.profile});
+});
+// one tab per machine ("host") in the data; the tab bar only shows with two or more
+const hostOf = (s) => s.host || "local";
+const HOST_LABELS = { local: "This Mac" };
+const hosts = () => [...new Map((last ? last.sections : []).map(s => [hostOf(s), s.host_label || HOST_LABELS[hostOf(s)] || hostOf(s)])).entries()];
+const WEEK_S = 7 * 86400, MIN_DAYS = 1;   // same scoring as claude-pick / codex-pick
+const EXTRA = ["today", "total", "cost", "sessions"];
+let tab = (() => { try { return localStorage.getItem("aiuse-tab") || "local"; } catch (e) { return "local"; } })();
+let last = null, nextAt = 0, intervalMs = 3600000, refreshing = false;
+
+const now = () => Date.now() / 1000;
+const fmtWhen = (ts) => new Date(ts * 1000).toLocaleString([], {weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"});
+
+// a row is "dead" when nothing on it can be trusted or it can never be picked
+const isDead = (r) => r.values.auth !== "OK" || /HTTP 401|not logged in|token expired|TOKEN REJECTED|LOGGED OUT/i.test(r.note || "");
+
+// spare weekly % per day left before reset -- the number both pickers rank by
+function spare(r) {
+  const w = r.limits.week;
+  if (!w || !w.resets_at || isDead(r)) return null;
+  const days = Math.max((w.resets_at - now()) / 86400, 0);
+  return (100 - w.pct) / Math.max(days, MIN_DAYS);
+}
+
+function meter(r) {
+  const w = r.limits.week;
+  if (!w) return '<span class="chip" title="No weekly limit reported">–</span>';
+  let pace = "", paceTip = "";
+  if (w.resets_at && w.color !== "dim") {
+    const elapsed = Math.min(Math.max(1 - (w.resets_at - now()) / WEEK_S, 0), 1) * 100;
+    pace = `<b class="pace" style="left:${elapsed.toFixed(1)}%"></b>`;
+    const diff = Math.round(w.pct - elapsed);
+    paceTip = `\nEven pace by now: ${Math.round(elapsed)}% (tick) · ` +
+      (diff > 0 ? `${diff} pts ahead of pace` : diff < 0 ? `${-diff} pts under pace` : "on pace");
+  }
+  const tip = w.color === "dim"
+    ? "Weekly window: reset since the last snapshot, so nothing used yet"
+    : `Weekly limit: ${w.pct}% used, ${100 - w.pct}% left` + (w.resets_at ? `\nResets in ${w.left} (${fmtWhen(w.resets_at)})` : "") + paceTip;
+  const ico = w.color === "red" ? ' <span class="ico">⚠</span>' : w.color === "yellow" ? ' <span class="ico">●</span>' : "";
+  let h = `<div class="meter ${w.color}" title="${esc(tip)}">
+    <div class="track"><i style="width:${Math.min(w.pct, 100)}%"></i>${pace}</div>
+    <span class="pct">${w.pct}%${ico}</span>
+    <span class="reset">${w.left && w.left !== "-" ? "↻ " + esc(w.left) : ""}</span></div>`;
+  const sc = r.scoped;
+  if (sc && sc.pct > 0) {
+    h += `<div class="sub" title="${esc(sc.label)}-only weekly limit (doesn't count toward the pick)">
+      <span>${esc(sc.label)}</span><span class="mt"><i style="width:${Math.min(sc.pct, 100)}%"></i></span><span>${Math.round(sc.pct)}%</span></div>`;
+  }
+  return h;
+}
+
+function section(sec) {
+  const labels = sec.columns.map(c => c[0]);
+  const extra = labels.filter(l => EXTRA.includes(l));
+  const rows = sec.rows;
+  const ok = rows.filter(r => r.values.auth === "OK").length;
+  const hot = rows.filter(r => !isDead(r) && r.limits.week && r.limits.week.color === "red").length;
+  const warm = rows.filter(r => !isDead(r) && r.limits.week && r.limits.week.color === "yellow").length;
+  const pickName = sec.pick && sec.pick.name;
+  // accounts the picker would never choose right now (codex: non-PRO plan; both: weekly >= 95%)
+  const elig = sec.pick && sec.pick.eligible ? new Set(sec.pick.eligible) : null;
+  const skipped = (r) => !!elig && !isDead(r) && !elig.has(r.values.profile);
+  const spares = rows.map(r => skipped(r) ? null : spare(r)), best = Math.max(...spares.filter(x => x != null));
+  const t = sec.total || {};
+  const totals = [t.total && `<b>${esc(t.total)}</b> tokens`, t.cost && t.cost !== "-" && `<b>${esc(t.cost)}</b>`].filter(Boolean).join(" · ");
+
+  let h = `<section><div class="head"><h2>${TITLES[sec.key] || esc(sec.title)}</h2>
+    <span class="meta">${ok}/${rows.length} signed in</span>
+    ${hot ? `<span class="flag crit" title="Weekly limit at 80% or more">⚠ ${hot} near limit</span>` : ""}
+    ${warm ? `<span class="flag warn full" title="Weekly limit at 50–79%">● ${warm} past half</span>` : ""}
+    <span class="spacer"></span>${totals ? `<span class="totals">${totals}</span>` : ""}</div>`;
+
+  if (sec.pick) {
+    const pr = rows.find(r => r.values.profile === pickName);
+    if (pr) {
+      const w = pr.limits.week || {}, s = spare(pr);
+      const why = [w.pct != null && `${w.pct}% used`, w.left && w.left !== "-" && `resets in ${w.left}`, s != null && `${s.toFixed(0)}%/day spare`].filter(Boolean).join(" · ");
+      h += `<div class="pick" title="${esc(`${sec.key}-pick: ${sec.pick.why}`)}"><span class="lbl">Next <code>${PICK_CMD[sec.key] || sec.key}</code></span>
+        <span class="arrow">→</span><b>${esc(pickName)}</b><span class="why">${esc(why)}</span></div>`;
+    } else {
+      h += `<div class="pick none">⚠ ${esc(sec.pick.why || "no account can be picked")}</div>`;
+    }
+  }
+
+  h += `<table><tr><th>Account</th><th class="full c-plan">Plan</th><th class="c-meter">Weekly limit</th>
+    <th class="num full c-spare" title="Spare weekly % per day left before reset: (100 − used) ÷ days left (min 1). The pickers choose the highest.">Spare/day</th>
+    <th><span class="src-h">Source</span></th>${extra.map(l => `<th class="num full c-${l}">${l}</th>`).join("")}</tr>`;
+
+  rows.forEach((r, i) => {
+    const v = r.values, dead = isDead(r), picked = pickName === v.profile;
+    let notes = r.notes || (r.note ? [r.note] : []);
+    if (r.scoped) notes = notes.filter(n => !/^\S+ weekly \d+%$/.test(n));
+    const msgs = notes.map(n => {
+      const warn = v.auth !== "OK" || /fail|error|HTTP|LIMIT|not logged|expired|token|stale|rejected/i.test(n);
+      return `<div class="msg ${warn ? "warn" : "info"}">${warn ? "⚠ " : ""}${esc(n)}</div>`;
+    }).join("");
+    const s = spares[i];
+    const srcTip = r.src === "live" ? "Fetched live from the provider" : "Local snapshot (live fetch failed or not available)";
+    const age = r.src && v["as of"] && v["as of"] !== "0m" ? ` · ${esc(v["as of"])}` : "";
+    h += `<tr class="row${picked ? " picked" : ""}${dead ? " dead" : ""}">
+      <td class="acct" title="${esc(v.email || "")}"><div class="name"><b>${esc(v.profile)}</b>
+        ${picked ? '<span class="tag next">next</span>' : ""}${v.auth !== "OK" ? `<span class="tag off">${esc(v.auth)}</span>` : ""}
+        ${skipped(r) ? `<span class="tag off" title="${esc(SKIP_WHY[sec.key] || "not eligible for the pick")}">skip</span>` : ""}</div>
+        <div class="email">${esc(v.email && v.email !== "-" ? v.email : "–")}</div>${msgs}${dead && Array.isArray(r.fix) && r.fix.length
+          ? `<button class="fix" data-section="${esc(sec.key)}" data-profile="${esc(v.profile)}" title="Opens Terminal and runs: ${esc(r.fix.join(" "))}">↻ Re-login in Terminal</button>` : ""}</td>
+      <td class="full c-plan"><span class="chip">${esc(v.plan || "–")}</span></td>
+      <td class="c-meter">${meter(r)}</td>
+      <td class="num full c-spare"><span class="spare${sec.pick && s != null && s === best ? " top" : ""}">${s == null ? "–" : s.toFixed(0) + "%"}</span></td>
+      <td><span class="src ${r.src === "live" ? "live" : ""}" title="${srcTip}"><i></i><span class="src-text">${esc(r.src || "–")}${age}</span></span></td>
+      ${extra.map(l => `<td class="num full c-${l}">${esc(v[l] ?? "–")}</td>`).join("")}</tr>`;
+  });
+  return h + "</table></section>";
+}
+
+// AI CLI Launcher fetches on its own clock (hourly, or on Refresh) and says when the next fetch is due
+function update(data, nextAtMs, intervalSec) {
+  last = data; refreshing = false; intervalMs = intervalSec * 1000;
+  $("b-refresh").classList.remove("busy");
+  $("error").hidden = true;
+  render();
+  nextAt = nextAtMs;
+  tick();
+  reportSize();
+}
+
+// a refresh rewrites #root, which would wipe a drag-selection the user is about to copy:
+// while text in #root is selected, hold the refresh and apply it once the selection is cleared
+let renderHeld = false;
+const hasSelection = () => { const sel = getSelection(); return sel && !sel.isCollapsed && $("root").contains(sel.anchorNode); };
+document.addEventListener("selectionchange", () => { if (renderHeld && !hasSelection()) { renderHeld = false; render(); reportSize(); } });
+
+function render(force) {
+  if (!last) return;
+  if (!force && hasSelection()) { renderHeld = true; return; }
+  const list = hosts();
+  if (!list.some(([h]) => h === tab)) tab = list.length ? list[0][0] : "local";  // a saved tab that no longer exists
+  // tab badges: accounts on that machine that are not OK (logged out, rejected, stale...)
+  $("tabs").hidden = list.length < 2;
+  $("tabs").innerHTML = list.map(([host, label]) => {
+    const rows = last.sections.filter(s => hostOf(s) === host).flatMap(s => s.rows);
+    const bad = rows.filter(r => r.values.auth !== "OK").length;
+    const badge = !rows.length ? "" : bad ? ` <span class="badge" title="${bad} account(s) need attention">${bad}</span>`
+                                          : ' <span class="badge ok" title="all signed in">✓</span>';
+    return `<button data-host="${esc(host)}" class="${host === tab ? "sel" : ""}">${esc(label)}${badge}</button>`;
+  }).join("");
+  for (const b of $("tabs").querySelectorAll("button")) b.onclick = () => {
+    tab = b.dataset.host;
+    try { localStorage.setItem("aiuse-tab", tab); } catch (e) {}
+    getSelection().removeAllRanges();
+    render(true); reportSize();
+  };
+  const secs = last.sections.filter(s => hostOf(s) === tab);
+  $("root").innerHTML = secs.length ? secs.map(section).join("")
+    : '<div class="empty">No Claude Code, Codex, Grok or agy accounts found.<br>Add them to <code>~/.config/aiuse/config.json</code> (see <code>aiuse/config.example.json</code>).</div>';
+}
+
+function showError(text) { refreshing = false; $("b-refresh").classList.remove("busy"); $("error").textContent = text; $("error").hidden = false; tick(); }
+function setBusy(busy) { refreshing = busy; $("b-refresh").classList.toggle("busy", busy); if (!last && busy) $("error").hidden = true; tick(); }
+const fmtLeft = (ms) => { const s = Math.round(ms / 1000); return s >= 90 ? Math.round(s / 60) + "m" : s + "s"; };
+
+function tick() {
+  if (!last) { $("stamp-txt").textContent = refreshing ? "loading…" : "no data yet"; return; }
+  const at = new Date(last.generated_at * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+  const ms = Math.max(0, nextAt - Date.now());
+  $("stamp-txt").textContent = refreshing ? `Updated ${at} · refreshing…` : `Updated ${at} · next in ${fmtLeft(ms)}`;
+  $("ring").setAttribute("stroke-dashoffset", (28.9 * (refreshing ? 0 : 1 - Math.min(ms / intervalMs, 1))).toFixed(2));
+  $("stamp").title = "Refreshes automatically every " + Math.round(intervalMs / 60000) + " min. Click Refresh (⌘R) to fetch now.";
+}
+setInterval(tick, 1000);
+
+function reportSize() { post({type: "size", height: document.body.scrollHeight, compact: document.body.classList.contains("compact")}); }
+
+function setState(state) {
+  $("b-pin").classList.toggle("on", !!state.pinned);
+  $("b-compact").classList.toggle("on", !!state.compact);
+  document.body.classList.toggle("compact", !!state.compact);
+  requestAnimationFrame(reportSize);
+}
+
+$("b-refresh").onclick = () => post({type: "refresh"});
+$("b-pin").onclick = () => post({type: "pin"});
+$("b-compact").onclick = () => post({type: "compact"});
+post({type: "ready"});
+</script>
+</body></html>

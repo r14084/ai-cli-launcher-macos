@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""claude-pick [claude args...]  — choose which Claude Code account a bare `claude` should run as.
+
+Accounts come from the "claude" section of ~/.config/aiuse/config.json (see aiuse_config.py).
+Meant to be called by a `claude` shell function (see the README). Prints "<name>\t<config_dir>"
+on stdout (config_dir empty = the default ~/.claude account) and a one-line note on stderr.
+
+  claude-pick --status   table of every account (live usage when possible), picks nothing
+
+Rules
+  * subcommands (auth, mcp, update, ...) and --help/--version  -> the first account in the config
+  * -c/--continue, -r/--resume   -> account holding the newest session for this folder
+  * -r <session-id>              -> account that owns that session file
+  * everything else              -> highest spare weekly quota per day left before the weekly reset
+                                    ((100 - week%) / days-to-reset, days floored at 1), so quota that
+                                    would expire unused soon gets spent first; ties -> lower week%.
+                                    Accounts with < 20% weekly left only used if nothing else qualifies;
+                                    skip week>=95%. Weekly only: the 5h window no longer applies.
+                                    (only the all-models limits count; model-scoped ones like Fable are ignored)
+
+Usage is fetched live from /api/oauth/usage (the endpoint Claude Code's /usage uses; it costs
+no quota) with each account's keychain token. An expired token is refreshed by Claude Code
+itself via a call with a bogus model (fails before any inference -> no quota).
+The endpoint rate-limits (429) easily, so every good live result is kept in
+~/.cache/claude-pick.json (shared with aiuse) and reused for FRESH_S seconds instead of calling
+again. If live fails, the newer of that last good result and the snapshot Claude Code cached in
+<config>/.claude.json is used. macOS only: tokens are read from the login Keychain.
+"""
+import concurrent.futures as cf
+import datetime as dt
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import ssl
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import aiuse_config  # noqa: E402
+
+HOME = Path.home()
+CLAUDE_BIN = shutil.which("claude") or "claude"
+# name -> CLAUDE_CONFIG_DIR (None = default account, ~/.claude + ~/.claude.json)
+PROFILES = aiuse_config.claude_profiles()
+DEFAULT = next(iter(PROFILES), None)
+SSL_CTX = ssl.create_default_context()
+MAX_WEEK = 95
+MIN_WEEK_LEFT = 20   # % weekly headroom needed to be in the preferred pool
+MIN_DAYS = 1.0       # floor for days-to-reset so a near reset doesn't explode the score
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+CACHE = HOME / ".cache/claude-pick.json"   # name -> {"at": epoch, "util": /usage payload}
+FRESH_S = 300        # reuse a live result this new instead of calling the endpoint again
+_cache_lock = threading.Lock()
+SUBCOMMANDS = {"agents", "attach", "auth", "auto-mode", "doctor", "gateway", "import", "install",
+               "logs", "mcp", "plugin", "plugins", "purge", "respawn", "rm", "setup-token", "stop",
+               "kill", "ultrareview", "update", "upgrade"}
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+
+
+def cfg_dir(name):
+    return PROFILES[name] or HOME / ".claude"
+
+
+def claude_json(name):
+    return PROFILES[name] / ".claude.json" if PROFILES[name] else HOME / ".claude.json"
+
+
+def keychain_service(name):
+    d = PROFILES[name]
+    if d is None:
+        return "Claude Code-credentials"
+    return "Claude Code-credentials-" + hashlib.sha256(str(d).encode()).hexdigest()[:8]
+
+
+def claude_env(name):
+    env = dict(os.environ)
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    if PROFILES[name]:
+        env["CLAUDE_CONFIG_DIR"] = str(PROFILES[name])
+    return env
+
+
+def read_token(name):
+    try:
+        raw = subprocess.run(["security", "find-generic-password", "-s", keychain_service(name), "-w"],
+                             capture_output=True, text=True, timeout=5).stdout.strip()
+        return json.loads(raw).get("claudeAiOauth") or None
+    except Exception:
+        return None
+
+
+def refresh_token(name):
+    """Let Claude Code refresh its own OAuth token: a bogus model fails before inference."""
+    try:
+        subprocess.run([CLAUDE_BIN, "-p", "--model", "claude-nonexistent-0", "x"], env=claude_env(name),
+                       cwd="/tmp", stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+    except Exception:
+        pass
+    return read_token(name)
+
+
+def parse_iso(s):
+    try:
+        return dt.datetime.fromisoformat(s).timestamp() if s else None
+    except ValueError:
+        return None
+
+
+def windows_from(util, now):
+    """{'week': pct, 'week_reset': epoch} from a /usage payload; a rolled-over window counts as 0.
+    Weekly all-models limit only -- the 5h (session) window no longer applies."""
+    entries = [(e.get("percent"), e.get("resets_at")) for e in (util.get("limits") or [])
+               if e.get("group") == "weekly" and e.get("percent") is not None
+               and not e.get("scope")]  # skip model-scoped limits (e.g. Fable-only)
+    raw = util.get("seven_day")
+    if not entries and isinstance(raw, dict) and raw.get("utilization") is not None:
+        entries = [(raw["utilization"], raw.get("resets_at"))]
+    if not entries:
+        return {}
+    live = [(p, r) for p, r in entries if not (parse_iso(r) and parse_iso(r) <= now)]
+    if not live:
+        return {"week": 0}
+    pct, reset = max(live, key=lambda e: e[0])
+    return {"week": pct, "week_reset": parse_iso(reset)}
+
+
+def fmt_age(seconds):
+    m = int(max(seconds, 0) // 60)
+    return f"{m}m" if m < 120 else f"{m // 60}h"
+
+
+def load_cache():
+    try:
+        return json.loads(CACHE.read_text())
+    except Exception:
+        return {}
+
+
+def save_cache(name, util, at):
+    """Remember a good live /usage result (atomic write; the lock covers this process's threads)."""
+    with _cache_lock:
+        data = load_cache()
+        data[name] = {"at": at, "util": util}
+        try:
+            CACHE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = CACHE.with_name(f"{CACHE.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(json.dumps(data))
+            os.replace(tmp, CACHE)
+        except Exception:
+            pass
+
+
+def live_util(name, max_age=FRESH_S):
+    """(util payload, fetched_at, error) for one account.
+
+    A good live result <= max_age seconds old (from claude-pick or aiuse) is reused without a
+    call. Otherwise /api/oauth/usage is called and a good answer cached. If that fails, the last
+    good live result (any age) comes back with the error, so callers can weigh it against the
+    .claude.json snapshot. No keychain token = logged out -> (None, None, "not logged in")."""
+    now = time.time()
+    tok = read_token(name)  # checked first so a just-logged-out account never looks usable
+    if not tok:
+        return None, None, "not logged in"
+    last = load_cache().get(name)
+    if last and now - last.get("at", 0) <= max_age:
+        return last["util"], last["at"], None
+    if (tok.get("expiresAt") or 0) / 1000 < now + 60:
+        tok = refresh_token(name) or tok
+    if (tok.get("expiresAt") or 0) / 1000 <= now:
+        err = "token expired"
+    else:
+        try:
+            req = urllib.request.Request(USAGE_URL, headers={
+                "Authorization": "Bearer " + tok["accessToken"], "anthropic-beta": "oauth-2025-04-20",
+                "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=5, context=SSL_CTX) as r:
+                util = json.load(r)
+            save_cache(name, util, now)
+            return util, now, None
+        except Exception as e:
+            err = f"live failed ({getattr(e, 'code', type(e).__name__)})"
+    if last:
+        return last["util"], last["at"], err
+    return None, None, err
+
+
+def usage(name):
+    now = time.time()
+    info = {"name": name, "email": None, "src": None, "week": None, "note": ""}
+    try:
+        cj = json.loads(claude_json(name).read_text())
+        info["email"] = (cj.get("oauthAccount") or {}).get("emailAddress")
+    except Exception:
+        cj = {}
+    util, at, err = live_util(name)
+    if err == "not logged in":
+        info["note"] = err
+        return info
+    snap = cj.get("cachedUsageUtilization") or {}
+    snap_at = (snap.get("fetchedAtMs") or 0) / 1000
+    if util is not None and (not err or at >= snap_at):
+        info.update(windows_from(util, now))
+        age = now - at
+        info["src"] = ("live" if age < 60 else f"live {fmt_age(age)} ago") if not err else f"last live {fmt_age(age)} old"
+    elif snap.get("utilization"):
+        info.update(windows_from(snap["utilization"], now))
+        info["src"] = f"cache {fmt_age(now - snap_at)} old"
+    if err:
+        info["note"] = err
+    return info
+
+
+def all_usage():
+    with cf.ThreadPoolExecutor(len(PROFILES)) as ex:
+        return list(ex.map(usage, PROFILES))
+
+
+def days_left(r):
+    """Days until the weekly window resets (7 if unknown)."""
+    rs = r.get("week_reset")
+    return max((rs - time.time()) / 86400, 0) if rs else 7.0
+
+
+def week_rate(r):
+    """Spare weekly % per day remaining: high = lots of quota that will expire unused if not spent."""
+    return (100 - (r["week"] or 0)) / max(days_left(r), MIN_DAYS)
+
+
+def pick_by_usage(rows=None):
+    """rows: usage() dicts with name/email/src/week/week_reset (default: fetch now).
+    Returns (name, reason)."""
+    rows = [r for r in (all_usage() if rows is None else rows) if r["src"]]
+    ok = [r for r in rows if (r["week"] or 0) < MAX_WEEK]
+    pool = ok or [r for r in rows if (r["week"] or 0) < 100]
+    if not pool:
+        return DEFAULT, f"no account has usage left (or usage unreadable) -> {DEFAULT}"
+    roomy = [r for r in pool if 100 - (r["week"] or 0) >= MIN_WEEK_LEFT]
+    pool = roomy or pool
+    best = min(pool, key=lambda r: (-week_rate(r), r["week"] or 0, list(PROFILES).index(r["name"])))
+    why = (f"week {best['week'] or 0:.0f}% (reset in {days_left(best):.1f}d)"
+           f" → {week_rate(best):.0f}%/day spare [{best['src']}]")
+    if not ok:
+        why += "  ⚠ every account is near its limit"
+    return best["name"], f"{best['email'] or '?'} · {why}"
+
+
+def project_dir_name(path):
+    return re.sub(r"[^a-zA-Z0-9]", "-", path)
+
+
+def newest_session_here():
+    enc = project_dir_name(os.getcwd())
+    best = None
+    for name in PROFILES:
+        base = cfg_dir(name) / "projects"
+        dirs = [base / enc] if (base / enc).is_dir() else [Path(p) for p in glob.glob(str(base / (enc[:200] + "*")))]
+        for d in dirs:
+            for f in d.glob("*.jsonl"):
+                m = f.stat().st_mtime
+                if not best or m > best[0]:
+                    best = (m, name)
+    return best[1] if best else None
+
+
+def session_owner(sid):
+    for name in PROFILES:
+        if glob.glob(str(cfg_dir(name) / "projects" / "*" / f"{sid}.jsonl")):
+            return name
+    return None
+
+
+def decide(args):
+    if args and (args[0] in SUBCOMMANDS or args[0] in ("-h", "--help", "-v", "--version")):
+        return DEFAULT, None
+    if any(a in ("-h", "--help", "-v", "--version") for a in args):
+        return DEFAULT, None
+    resume_val = None
+    resume = False
+    for i, a in enumerate(args):
+        if a in ("-c", "--continue"):
+            resume = True
+        elif a in ("-r", "--resume"):
+            resume = True
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                resume_val = args[i + 1]
+        elif a.startswith("--resume="):
+            resume, resume_val = True, a.split("=", 1)[1]
+    if resume_val and UUID_RE.match(resume_val):
+        owner = session_owner(resume_val)
+        if owner:
+            return owner, f"owns session {resume_val[:8]}"
+    if resume:
+        owner = newest_session_here()
+        if owner:
+            return owner, "latest session in this folder"
+    return pick_by_usage()
+
+
+def status():
+    print(f"{'account':9} {'email':38} {'week':>5} {'reset':>11} {'%/day':>6}  source")
+    rows = all_usage()
+    for r in rows:
+        w = "-" if r["week"] is None else f"{r['week']:.0f}%"
+        rs = r.get("week_reset")
+        rs = dt.datetime.fromtimestamp(rs).strftime("%m-%d %H:%M") if rs else "-"
+        rate = "-" if r["week"] is None else f"{week_rate(r):.0f}"
+        print(f"{r['name']:9} {(r['email'] or '-'):38} {w:>5} {rs:>11} {rate:>6}  {r['src'] or '-'}"
+              + (f"  ({r['note']})" if r["note"] else ""))
+    name, why = pick_by_usage(rows)
+    print(f"\nbare `claude` would pick: {name}  ({why})")
+
+
+def main():
+    args = sys.argv[1:]
+    if not PROFILES:
+        print(f"claude-pick: no Claude Code accounts found (see {aiuse_config.PATH})", file=sys.stderr)
+        return
+    if args[:1] == ["--status"]:
+        return status()
+    try:
+        name, why = decide(args)
+    except Exception as e:
+        name, why = DEFAULT, f"picker error ({e}) -> {DEFAULT}"
+    if why:
+        print(f"→ {name}  {why}", file=sys.stderr)
+    print(f"{name}\t{PROFILES[name] or ''}")
+
+
+if __name__ == "__main__":
+    main()

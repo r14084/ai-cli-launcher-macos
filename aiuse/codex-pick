@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""codex-pick [codex args...]  — choose which Codex CLI account a bare `codex` should run as.
+
+Accounts come from the "codex" section of ~/.config/aiuse/config.json (name -> CODEX_HOME, see
+aiuse_config.py). Meant to be called by a `codex` shell function (see the README). Prints
+"<name>\t<codex_home>" on stdout, or nothing = run plain codex. A one-line note goes to stderr.
+
+  codex-pick --status   table of every account, picks nothing
+
+Rules
+  * management subcommands (login, mcp, update, ...) and --help/--version -> plain codex
+  * resume/fork <id>       -> account that owns that session file
+  * resume/fork (--last)   -> account holding the newest session for this folder
+  * everything else        -> account with the most spare weekly quota per day left before
+                              its weekly reset ((100 - week%) / days-to-reset, days floored at 1),
+                              so quota that would expire unused soon gets spent first (same rule
+                              as claude-pick). Accounts with < 20% weekly left are only used if
+                              nothing else qualifies; skip >=95% / limit reached. Ties -> lower
+                              weekly %. "codex_pick_plans" in the config limits the ChatGPT plans
+                              that may be picked (e.g. ["pro"]).
+
+Usage comes live from chatgpt.com/backend-api/wham/usage (what Codex's /status uses; costs no
+quota) with each account's own access token. If live fails, the last good result cached in
+~/.cache/codex-pick.json is used.
+"""
+import base64
+import concurrent.futures as cf
+import datetime as dt
+import glob
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import aiuse_config  # noqa: E402
+
+HOME = Path.home()
+ACCOUNTS = aiuse_config.codex_profiles()   # name -> CODEX_HOME
+ALLOWED_PLANS = aiuse_config.codex_pick_plans()   # None = any plan
+CACHE = HOME / ".cache/codex-pick.json"
+USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+SKIP_AT = 95
+MIN_WEEK_LEFT = 20   # % weekly headroom needed to be in the preferred pool
+MIN_DAYS = 1.0       # floor for days-to-reset so a near reset doesn't explode the score
+
+# management subcommands that spend no model quota -> plain codex.
+PLAIN_SUBCOMMANDS = {
+    "login", "logout", "completion", "help", "update", "doctor", "features", "mcp", "plugin",
+    "debug", "sandbox", "migrate-rollouts", "archive", "unarchive", "delete",
+}
+SESSION_SUBCOMMANDS = {"resume", "fork"}
+
+
+def note(msg):
+    print(f"codex-pick: {msg}", file=sys.stderr)
+
+
+def jwt(tok):
+    try:
+        s = tok.split(".")[1]
+        s += "=" * (-len(s) % 4)
+        return json.loads(base64.urlsafe_b64decode(s))
+    except Exception:
+        return {}
+
+
+def load_auth(name):
+    try:
+        a = json.loads((ACCOUNTS[name] / "auth.json").read_text())
+    except Exception:
+        return None
+    t = a.get("tokens") or {}
+    i = jwt(t.get("id_token", ""))
+    return {
+        "email": i.get("email", "?"),
+        "plan": i.get("https://api.openai.com/auth", {}).get("chatgpt_plan_type", "?"),
+        "access": t.get("access_token"),
+        "account_id": t.get("account_id") or "",
+    }
+
+
+def fetch_usage(auth):
+    req = urllib.request.Request(USAGE_URL, headers={
+        "Authorization": "Bearer " + auth["access"],
+        "chatgpt-account-id": auth["account_id"],
+        "User-Agent": "codex-cli",
+    })
+    try:
+        r = json.load(urllib.request.urlopen(req, timeout=6))
+    except urllib.error.HTTPError as e:
+        return {"error": f"HTTP {e.code}"}
+    except Exception as e:
+        return {"error": type(e).__name__}
+    rl = r.get("rate_limit") or {}
+    wins = [w for w in (rl.get("primary_window"), rl.get("secondary_window")) if w]
+    # the weekly window is the longest one
+    week = max(wins, key=lambda w: w.get("limit_window_seconds") or 0) if wins else {}
+    return {
+        "week": week.get("used_percent"),
+        "week_reset": week.get("reset_at"),
+        "limit_reached": bool(rl.get("limit_reached")) or rl.get("allowed") is False,
+        "at": time.time(),
+    }
+
+
+def gather():
+    auths = {n: load_auth(n) for n in ACCOUNTS}
+    try:
+        cache = json.loads(CACHE.read_text())
+    except Exception:
+        cache = {}
+    live = {}
+    with cf.ThreadPoolExecutor(max(len(auths), 1)) as ex:
+        futs = {ex.submit(fetch_usage, a): n for n, a in auths.items() if a and a["access"]}
+        for f in cf.as_completed(futs):
+            live[futs[f]] = f.result()
+    rows = {}
+    for n, a in auths.items():
+        u = live.get(n) or {"error": "not logged in"}
+        src = "live"
+        if "error" in u and n in cache and u["error"] != "HTTP 401":
+            u, src = dict(cache[n], error=u["error"]), "cached"
+        elif "error" not in u:
+            cache[n] = u
+        rows[n] = {"auth": a, "usage": u, "src": src}
+    try:
+        CACHE.parent.mkdir(parents=True, exist_ok=True)
+        CACHE.write_text(json.dumps(cache))
+    except Exception:
+        pass
+    return rows
+
+
+def plan_allowed(auth):
+    return bool(auth) and (ALLOWED_PLANS is None or str(auth.get("plan")).lower() in ALLOWED_PLANS)
+
+
+def usable(row):
+    a, u = row["auth"], row["usage"]
+    if not plan_allowed(a):
+        return False
+    if u.get("error") == "HTTP 401" or u.get("week") is None:
+        return False
+    return not u.get("limit_reached") and u["week"] < SKIP_AT
+
+
+def days_left(u):
+    """Days until the weekly window resets (7 if unknown)."""
+    rs = u.get("week_reset")
+    return max((rs - time.time()) / 86400, 0) if rs else 7.0
+
+
+def score(u):
+    """Spare weekly % per day remaining: high = lots of quota that will expire unused if not spent."""
+    return (100 - u["week"]) / max(days_left(u), MIN_DAYS)
+
+
+def choose(rows):
+    """rows: {name: {"auth": {plan, ...}, "usage": {week, week_reset, limit_reached, ...}}} -> name or None"""
+    order = list(rows)
+    cands = [n for n, r in rows.items() if usable(r)]
+    if not cands:
+        return None
+    roomy = [n for n in cands if 100 - rows[n]["usage"]["week"] >= MIN_WEEK_LEFT]
+    cands = roomy or cands
+    return min(cands, key=lambda n: (-score(rows[n]["usage"]), rows[n]["usage"]["week"], order.index(n)))
+
+
+def explain(u):
+    return f"week {u['week']}% (reset in {days_left(u):.1f}d) → score {score(u):.0f}"
+
+
+def fmt_reset(ts):
+    return dt.datetime.fromtimestamp(ts).strftime("%m-%d %H:%M") if ts else "-"
+
+
+def status():
+    rows = gather()
+    pick = choose(rows)
+    print(f"{'':2}{'account':12}{'email':38}{'plan':9}{'week':>6}  {'reset':12}{'score':>6}  note")
+    for n, r in rows.items():
+        a, u = r["auth"] or {}, r["usage"]
+        wk = "-" if u.get("week") is None else f"{u['week']}%"
+        sc = "-" if u.get("week") is None else f"{score(u):.0f}"
+        notes = []
+        if a and not plan_allowed(a):
+            notes.append("plan not in codex_pick_plans, never picked")
+        if u.get("error"):
+            notes.append(u["error"] + (" (using cache)" if r["src"] == "cached" else ""))
+        if u.get("limit_reached"):
+            notes.append("LIMIT REACHED")
+        mark = "→ " if n == pick else "  "
+        print(f"{mark}{n:12}{a.get('email', '?'):38}{a.get('plan', '-'):9}{wk:>6}  "
+              f"{fmt_reset(u.get('week_reset')):12}{sc:>6}  {'; '.join(notes)}")
+
+
+def session_files(name):
+    for sub in ("sessions", "archived_sessions"):
+        yield from glob.glob(str(ACCOUNTS[name] / sub / "**/*.jsonl"), recursive=True)
+
+
+def session_cwd(path):
+    try:
+        with open(path) as f:
+            first = json.loads(f.readline())
+        return (first.get("payload") or {}).get("cwd")
+    except Exception:
+        return None
+
+
+def find_session_owner(args):
+    """Account that owns the session named in args, or the newest session for this folder."""
+    sid = next((a for a in args[1:] if not a.startswith("-")), None)
+    if sid:
+        for n in ACCOUNTS:
+            if any(sid in os.path.basename(f) for f in session_files(n)):
+                return n, f"session {sid[:8]}…"
+        return None, None
+    cwd = os.getcwd()
+    best = None
+    for n in ACCOUNTS:
+        for f in session_files(n):
+            m = os.path.getmtime(f)
+            if best and m <= best[0]:
+                continue
+            if session_cwd(f) == cwd:
+                best = (m, n)
+    if best:
+        return best[1], "newest session in this folder"
+    return None, None
+
+
+def emit(name):
+    print(f"{name}\t{ACCOUNTS[name]}")
+
+
+def main():
+    args = sys.argv[1:]
+    if not ACCOUNTS:
+        note(f"no Codex accounts found (see {aiuse_config.PATH})")
+        return
+    if args[:1] == ["--status"]:
+        status()
+        return
+    if any(a in ("-h", "--help", "-V", "--version") for a in args):
+        return
+    if args and args[0] in PLAIN_SUBCOMMANDS:
+        return
+    if args and args[0] in SESSION_SUBCOMMANDS:
+        n, why = find_session_owner(args)
+        if n:
+            note(f"{n} ({why})")
+            emit(n)
+            return
+    rows = gather()
+    n = choose(rows)
+    if n is None:
+        signed_in = [n for n, r in rows.items() if plan_allowed(r["auth"])]
+        if not signed_in:
+            note("no signed-in account can be picked — running plain codex")
+            return
+        note(f"no account has usage left (or usage unreadable) — falling back to {signed_in[0]}")
+        emit(signed_in[0])
+        return
+    u = rows[n]["usage"]
+    src = "" if rows[n]["src"] == "live" else ", cached"
+    note(f"{n} {rows[n]['auth']['email']} — {explain(u)}{src}")
+    emit(n)
+
+
+if __name__ == "__main__":
+    main()
