@@ -2,6 +2,10 @@
 
 Launch **Claude Code**, **OpenAI Codex CLI**, or **OpenCode** in a project folder from the Mac menu bar. Jump back to an open Terminal tab, resume a conversation, and check account usage without switching between CLI dashboards.
 
+![AI CLI Launcher showing starred and color-coded projects with Claude, Codex, OpenCode and Resume buttons](screenshots/launcher.png)
+
+*Both screenshots use sample projects, accounts and usage data.*
+
 | What you want to do | How |
 | --- | --- |
 | Start coding in a project | Press **⌃⌥⌘M**, type a folder name, then press **⌘1** for Claude, **⌘2** for Codex, or **⌘3** for OpenCode. |
@@ -109,6 +113,8 @@ Make them executable (`chmod +x`). AI CLI Launcher finds them when it starts and
 ## AI Usage
 
 Click the **bar chart** beside the new-folder button, press **⌘U**, or choose **Window → AI Usage**. Each CLI gets a card with one row per account: how much of the weekly limit is used (the tick marks an even pace through the week), the time until it resets, sign-in status, plan, and local token totals. It covers Claude Code, Codex CLI, Grok Build, and the Antigravity CLI (`agy`).
+
+![AI Usage showing weekly limits, reset times and the next account for Claude Code and Codex CLI](screenshots/usage.png)
 
 AI CLI Launcher fetches usage when it starts and then once an hour. Click **Refresh** or press **⌘R** in the window to fetch now. **Compact** (⌘1) shrinks the window to the meters, and **Pin** (⌘T) keeps it above other windows.
 
