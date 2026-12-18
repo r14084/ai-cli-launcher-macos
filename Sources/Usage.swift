@@ -7,9 +7,6 @@ extension Notification.Name {
 
 /// The data behind the AI Usage window: one snapshot from `ai-usage-dashboard`'s own collect(),
 /// which is what `aiuse` shows. Fetched at launch, every hour, and on Refresh.
-///
-/// The dashboard is `~/.local/bin/ai-usage-dashboard` when `aiuse/install.sh` has installed it,
-/// otherwise the copy `build.sh` bundles into the app.
 @MainActor
 final class Usage {
     static let interval: TimeInterval = 3600
@@ -81,17 +78,11 @@ final class Usage {
 
     private struct Failure: Error { let message: String }
 
-    private nonisolated static func dashboard(home: String) -> String? {
-        let installed = (home as NSString).appendingPathComponent(".local/bin/ai-usage-dashboard")
-        if FileManager.default.isReadableFile(atPath: installed) { return installed }
-        return Bundle.main.url(forResource: "ai-usage-dashboard", withExtension: nil, subdirectory: "aiuse")?.path
-    }
-
     private nonisolated static func collect() -> Result<String, Failure> {
         // AI CLI Launcher may have been started from a CLI session that overrides HOME (a Codex profile,
         // for one). The helper gets the account's real home and none of that session's variables.
         let home = NSHomeDirectoryForUser(NSUserName()) ?? NSHomeDirectory()
-        guard let script = dashboard(home: home) else {
+        guard let script = Bundle.main.url(forResource: "ai-usage-dashboard", withExtension: nil, subdirectory: "aiuse")?.path else {
             return .failure(Failure(message: "ai-usage-dashboard is missing from the app. Run ./build.sh again."))
         }
         let process = Process()

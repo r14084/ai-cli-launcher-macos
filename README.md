@@ -124,7 +124,7 @@ With two or more Claude Code or Codex accounts, the card also shows which accoun
 
 Without configuration, AI Usage shows each CLI's default account when its folder exists (`~/.claude`, `~/.codex`, `~/.grok`) and `agy` when it is on your PATH. To list several accounts, see [Configuration](#configuration).
 
-The window runs the dashboard that `build.sh` bundles into the app. If you install the command-line tools, `~/.local/bin/ai-usage-dashboard` is used instead, so you can customize that copy.
+Starting with 0.1.1, the launcher always uses its bundled dashboard so an older command-line installation cannot hide **Re-login**. Rebuild and reopen the app to upgrade. If you previously defined accounts in a custom script, list them in `~/.config/aiuse/config.json` instead. Standalone tools are unchanged.
 
 ## aiuse on the command line
 
@@ -196,7 +196,7 @@ codex() {
 - Usage requests rely on existing CLI sign-ins, including Claude Code credentials in macOS Keychain and local Codex and Grok authentication files. Never put credentials in the example config or share your local config, logs, caches or raw dashboard output.
 - Provider endpoints are undocumented. Results can be missing or stale. Check the source and timestamp before relying on a number. Cost estimates are approximate.
 - When Claude credentials expire, the picker may invoke Claude Code with a placeholder model to trigger a refresh.
-- The app prefers an existing `~/.local/bin/ai-usage-dashboard` over the bundled copy. Only use a copy you trust. It supplies the Terminal commands behind **Re-login**.
+- The bundled dashboard supplies the Terminal commands behind **Re-login**. The launcher does not load `~/.local/bin/ai-usage-dashboard`.
 - Hide email addresses, account labels, project paths and session names before sharing screenshots or filing issues.
 
 AI CLI Launcher stores project preferences, recent launch times, and session pins in macOS UserDefaults under `com.github.r14084.AICLILauncher`. The CLIs keep their own conversation history. The usage tools cache their last results in `~/.cache` (`claude-pick.json`, `codex-pick.json`, `agy-usage.json`, and the `aiuse-gui` window state). Treat these files as private.

@@ -20,7 +20,6 @@ rm -rf -- "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/aiuse"
 cp Info.plist "$app/Contents/Info.plist"
 cp Resources/AppIcon.icns aiuse/AIUsage.html "$app/Contents/Resources/"
-# The AI Usage window runs this bundled dashboard unless ~/.local/bin/ai-usage-dashboard exists.
 cp aiuse/ai-usage-dashboard aiuse/claude-pick aiuse/codex-pick aiuse/aiuse_config.py "$app/Contents/Resources/aiuse/"
 mv -f "$scratch/AICLILauncher" "$app/Contents/MacOS/AICLILauncher"
 codesign --force --sign - "$app"
